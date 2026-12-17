@@ -27,6 +27,15 @@ pub const MOUSEEVENTF_VIRTUALDESK: u32 = 0x4000;
 pub const MOUSEEVENTF_ABSOLUTE: u32 = 0x8000;
 pub const WHEEL_DELTA: i64 = 120;
 
+/// The wire uses screenshot pixels. One wheel notch is approximately 120 px;
+/// round any nonzero short movement up so Windows controls receive a whole notch.
+pub fn wheel_delta(pixels: i64, vertical: bool) -> Result<i16, String> {
+    let units = pixels.unsigned_abs().div_ceil(WHEEL_DELTA as u64) * WHEEL_DELTA as u64;
+    let units = i16::try_from(units).map_err(|_| "scroll distance exceeds the Windows wheel range")?;
+    // Windows uses positive for up/right; the wire uses positive for down/right.
+    Ok(if (pixels < 0) != vertical { -units } else { units })
+}
+
 /// Left and right Shift, Ctrl, Alt and Windows keys: input must not start
 /// while the user holds one, or plain input would become a different
 /// shortcut. Side-specific codes, so a key the agent itself holds (left
@@ -539,21 +548,15 @@ pub fn records_with(
                 flags: buttons(*button).1,
             }),
             PlannedEvent::Scroll { dx, dy } => {
-                // Positive wheel deltas scroll up or right; the value is a signed 16-bit count.
-                // Checked: a huge or i64::MIN distance must be refused, not overflow.
-                let reach = dx
-                    .checked_abs()
-                    .zip(dy.checked_abs())
-                    .and_then(|(a, b)| a.max(b).checked_mul(WHEEL_DELTA));
-                if !matches!(reach, Some(r) if r <= 32767) {
-                    return Err("scroll distance exceeds the Windows wheel range".into());
-                }
-                for (flags, lines) in [(MOUSEEVENTF_WHEEL, *dy), (MOUSEEVENTF_HWHEEL, -*dx)] {
-                    if lines != 0 {
+                for (flags, data) in [
+                    (MOUSEEVENTF_WHEEL, wheel_delta(*dy, true)?),
+                    (MOUSEEVENTF_HWHEEL, wheel_delta(*dx, false)?),
+                ] {
+                    if data != 0 {
                         out.push(Record::Mouse {
                             dx: 0,
                             dy: 0,
-                            data: (lines * WHEEL_DELTA) as i32,
+                            data: data.into(),
                             flags,
                         });
                     }
@@ -668,7 +671,7 @@ mod tests {
         );
         let r = records(&ev(PlannedEvent::Unicode { text: "é😀".into() }), screen).unwrap();
         assert_eq!(r.len(), 6, "one BMP unit plus a surrogate pair, down and up each");
-        let r = records(&ev(PlannedEvent::Scroll { dx: 1, dy: -2 }), screen).unwrap();
+        let r = records(&ev(PlannedEvent::Scroll { dx: 120, dy: 240 }), screen).unwrap();
         assert_eq!(
             r,
             vec![
@@ -681,12 +684,12 @@ mod tests {
                 Record::Mouse {
                     dx: 0,
                     dy: 0,
-                    data: -120,
+                    data: 120,
                     flags: MOUSEEVENTF_HWHEEL
                 },
             ]
         );
-        assert!(records(&ev(PlannedEvent::Scroll { dx: 0, dy: 300 }), screen).is_err());
+        assert!(records(&ev(PlannedEvent::Scroll { dx: 0, dy: 40_000 }), screen).is_err());
         for (dx, dy) in [(i64::MAX, 0), (0, i64::MIN), (i64::MIN, i64::MIN), (i64::MAX / 100, 1)] {
             assert!(
                 records(&ev(PlannedEvent::Scroll { dx, dy }), screen).is_err(),
@@ -694,7 +697,7 @@ mod tests {
             );
         }
         assert_eq!(
-            records(&ev(PlannedEvent::Scroll { dx: 0, dy: 273 }), screen)
+            records(&ev(PlannedEvent::Scroll { dx: 0, dy: 600 }), screen)
                 .unwrap()
                 .len(),
             1

@@ -60,7 +60,7 @@ pub fn disclosure(a: &Args) -> String {
 /// Windows backends (Windows only).
 pub fn main() -> i32 {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let a = match runner::parse_args(&args) {
+    let a = match runner::parse_windows_args(&args) {
         Ok(a) => a,
         Err(e) => {
             eprintln!("{e}");
@@ -113,17 +113,70 @@ pub fn explain(error: String) -> String {
 
 #[cfg(windows)]
 fn real(a: &Args, output: impl FnMut(String)) -> Result<(), String> {
+    use freefall_client_core::protocol::Mode;
+    use freefall_client_core::safety::{UserEvent, UserEventKind};
+    use freefall_client_core::session::{ConfirmHandler, OwnerHandshake};
+    use std::io::Read;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     win::init()?;
     let target = a.private.as_deref().map(win::find_target).transpose()?;
-    let backends = win::backends(target, a.mode == freefall_client_core::protocol::Mode::Background)?;
+    let owner = match std::env::var("FREEFALL_APP_HANDSHAKE") {
+        Ok(proof) => {
+            let [nonce, app, brain]: [&str; 3] = proof
+                .split(':')
+                .collect::<Vec<_>>()
+                .try_into()
+                .map_err(|_| "invalid Freefall launcher proof")?;
+            Some(OwnerHandshake {
+                nonce: nonce.into(),
+                app_proof: app.into(),
+                brain_proof: brain.into(),
+            })
+        }
+        Err(_) => None,
+    };
+    if a.mode == Mode::Drive {
+        if owner.is_none() {
+            return Err("start Drive mode from the Freefall Windows launcher".into());
+        }
+        if std::env::var("FREEFALL_SESSION_CONSENT").as_deref() != Ok("drive") {
+            win::consent_to_drive(a.private.as_deref().unwrap_or("the entire desktop"))?;
+        }
+    }
+    let backends = win::backends(target, a.mode == Mode::Background)?;
     let monitor = win::monitor::Monitor::start()?;
+    let stopped = Arc::new(AtomicBool::new(false));
+    if owner.is_some() {
+        let stopped = stopped.clone();
+        std::thread::spawn(move || {
+            let _ = std::io::stdin().read(&mut [0u8; 1]);
+            stopped.store(true, Ordering::Release);
+        });
+    }
     let hooks = RunHooks {
         // Unused without --private (full screen binds nothing).
         target: target.unwrap_or(FAKE_TARGET),
         // The session owns the monitor; the hooks come off when it ends.
-        user_events: Box::new(move || monitor.drain()),
+        user_events: Box::new(move || {
+            let mut events = monitor.drain();
+            if stopped.swap(false, Ordering::AcqRel) {
+                // Use the same NACK and release path as two physical Esc presses.
+                events.extend([0.0, 0.1].map(|t| UserEvent {
+                    kind: UserEventKind::KeyDown { escape: true },
+                    tag: 0,
+                    t,
+                }));
+            }
+            events
+        }),
     };
-    runner::run_with_output(CLIENT_NAME, a, backends, hooks, output)
+    let confirm: Option<ConfirmHandler> = (a.mode == Mode::Drive).then(|| {
+        Box::new(|request: &freefall_client_core::protocol::ConfirmRequest| win::confirm_action(&request.summary))
+            as ConfirmHandler
+    });
+    runner::run_with_owner(CLIENT_NAME, a, backends, hooks, owner, confirm, output)
 }
 
 #[cfg(not(windows))]

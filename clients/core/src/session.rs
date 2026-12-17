@@ -31,6 +31,21 @@ pub struct ClientConfig {
     /// `platform` in session.create (macos, windows, linux): the brain plans
     /// ctrl shortcuts on Windows and Linux. From the client name by default.
     pub platform: Option<String>,
+    pub owner: Option<OwnerHandshake>,
+}
+
+/// Single-use proofs computed by the launcher for a private local Brain.
+#[derive(Clone)]
+pub struct OwnerHandshake {
+    pub nonce: String,
+    pub app_proof: String,
+    pub brain_proof: String,
+}
+
+impl std::fmt::Debug for OwnerHandshake {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OwnerHandshake")
+    }
 }
 
 impl ClientConfig {
@@ -42,12 +57,14 @@ impl ClientConfig {
             drive_consent: false,
             confirm: ConfirmPolicy::Deny,
             platform: platform_of(client_name).map(str::to_string),
+            owner: None,
         }
     }
 }
 
 /// Drains the user's input since the last call (the OS monitor).
 pub type UserMonitor = Box<dyn FnMut() -> Vec<UserEvent>>;
+pub type ConfirmHandler = Box<dyn FnMut(&ConfirmRequest) -> bool>;
 
 const KEEP_FRAMES: usize = 16;
 const KEEP_TABLES: usize = 8;
@@ -108,11 +125,13 @@ pub struct Client<T: Transport> {
     /// brain messages and before every command, so takeover and Esc twice
     /// fire while a batch runs.
     monitor: Option<UserMonitor>,
+    confirm_handler: Option<ConfirmHandler>,
     /// Local-only notes (never sent to the brain or a model).
     pub log: Vec<String>,
     pub said: Vec<String>,
     pub labels: Vec<String>,
     pub results: Vec<CommandResult>,
+    pub input_timings: Vec<(String, f64)>,
     /// Local Windows diagnostics, kept separate from the session log and wire results.
     refusals: Vec<InputRefusal>,
 }
@@ -139,10 +158,12 @@ impl<T: Transport> Client<T> {
             finished: Vec::new(),
             stopped: false,
             monitor: None,
+            confirm_handler: None,
             log: Vec::new(),
             said: Vec::new(),
             labels: Vec::new(),
             results: Vec::new(),
+            input_timings: Vec::new(),
             refusals: Vec::new(),
         }
     }
@@ -201,6 +222,8 @@ impl<T: Transport> Client<T> {
             capabilities,
             drive_consent: (self.cfg.mode == Mode::Drive).then_some(self.cfg.drive_consent),
             platform: self.cfg.platform.clone(),
+            owner_nonce: self.cfg.owner.as_ref().map(|owner| owner.nonce.clone()),
+            owner_proof: self.cfg.owner.as_ref().map(|owner| owner.app_proof.clone()),
         };
         self.send(ev::SESSION_CREATE, &create)?;
         let deadline = Instant::now() + timeout;
@@ -213,13 +236,16 @@ impl<T: Transport> Client<T> {
     }
 
     pub fn send_text(&mut self, text: &str) -> Result<(), String> {
+        if self.cfg.owner.is_some() && self.session.is_none() {
+            return Err("the launcher Brain session is not authenticated".into());
+        }
         self.send(ev::INPUT_TEXT_APPEND, &json!({ "text": text }))
     }
 
     /// Capture and send one frame if the scope allows it, then the target's
     /// element table (Private mode). Returns whether a frame was sent.
     pub fn capture_once(&mut self) -> Result<bool, String> {
-        if self.stopped || self.guard.tripped().is_some() {
+        if self.stopped || self.guard.tripped().is_some() || (self.cfg.owner.is_some() && self.session.is_none()) {
             return Ok(false);
         }
         // Live layout first (#748): bounds, windows and input must agree
@@ -330,6 +356,12 @@ impl<T: Transport> Client<T> {
             Some(Incoming::Text(t)) => t,
         };
         let event = BrainEvent::parse(&text)?;
+        if let Some(owner) = &self.cfg.owner
+            && self.session.is_none()
+            && !matches!(&event, BrainEvent::SessionCreated(c) if c.owner_proof.as_ref() == Some(&owner.brain_proof))
+        {
+            return Err("the Freefall launcher could not authenticate its Brain session".into());
+        }
         self.handle(&event)?;
         Ok(Some(event))
     }
@@ -354,7 +386,21 @@ impl<T: Transport> Client<T> {
                 self.run_queue()?;
             }
             BrainEvent::ConfirmRequest(r) => {
-                let approved = self.cfg.confirm == ConfirmPolicy::Approve && !self.stopped;
+                let mut approved = false;
+                if self.confirm_handler.is_some() && !self.b.input.held().is_empty() {
+                    // Never keep a modifier or mouse button down while a modal
+                    // dialog waits, including when the launcher must close it.
+                    self.release_input();
+                } else if !self.stopped {
+                    let explicit = self.confirm_handler.as_mut().map(|handler| handler(r));
+                    approved = explicit.unwrap_or(self.cfg.confirm == ConfirmPolicy::Approve);
+                    if explicit == Some(true) {
+                        approved = self.poll_user()? == Decision::Ignore
+                            && self
+                                .binding()
+                                .is_some_and(|target| self.b.input.activate(target).is_ok());
+                    }
+                }
                 self.log.push(format!("confirm {:?}: {}", approved, r.summary));
                 self.send(
                     ev::CONFIRM_REPLY,
@@ -427,7 +473,23 @@ impl<T: Transport> Client<T> {
     }
 
     fn execute(&mut self, c: &WireCommand) -> CommandResult {
+        let started = Instant::now();
+        #[cfg(windows)]
+        if self.cfg.mode != Mode::DryRun {
+            let verb = c.line.split_whitespace().next().unwrap_or("");
+            let action = match verb {
+                "click" | "doubleclick" | "rightclick" => "클릭",
+                "type" | "key" | "press" => "키보드 입력",
+                "scroll" => "스크롤",
+                _ => "명령",
+            };
+            eprintln!("phase: {action} 실행 중");
+        }
         let outcome = self.run(c);
+        #[cfg(windows)]
+        eprintln!("phase: 결과 확인 중");
+        self.input_timings
+            .push((c.cmd_id.clone(), started.elapsed().as_secs_f64() * 1000.0));
         let at = self.now();
         match outcome {
             Ok(observed) => CommandResult {
@@ -538,6 +600,10 @@ impl<T: Transport> Client<T> {
         self.monitor = Some(monitor);
     }
 
+    pub fn set_confirmation_handler(&mut self, confirm: ConfirmHandler) {
+        self.confirm_handler = Some(confirm);
+    }
+
     /// Feed everything the user did since the last poll to the session.
     /// Returns the strongest decision (KillAll over Interrupt over Ignore).
     pub fn poll_user(&mut self) -> Result<Decision, String> {
@@ -556,9 +622,7 @@ impl<T: Transport> Client<T> {
         Ok(strongest)
     }
 
-    /// `open "name"`: no input events. A session with a target app opens only
-    /// that app (`Notepad` is `notepad.exe`). Dry-run plans it; the clients
-    /// have no launcher yet, so acting says so instead of acknowledging it.
+    /// A private Drive session may foreground only its already bound app.
     fn open(&self, name: &str) -> Result<Value, String> {
         let app = |s: &str| s.trim().to_lowercase().trim_end_matches(".exe").to_string();
         if let CaptureScope::Private { name: target, .. } = &self.cfg.scope
@@ -568,6 +632,12 @@ impl<T: Transport> Client<T> {
         }
         if self.cfg.mode == Mode::DryRun {
             return Ok(json!({ "via": "dry-run", "planned": ["open"] }));
+        }
+        if self.cfg.mode == Mode::Drive
+            && let Some(binding) = self.binding()
+        {
+            self.b.input.activate(binding)?;
+            return Ok(json!({ "via": "activate", "app": name }));
         }
         Err("bad_command: this client cannot open apps or folders yet".into())
     }

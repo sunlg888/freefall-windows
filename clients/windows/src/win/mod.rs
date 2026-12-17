@@ -12,6 +12,10 @@ use freefall_client_core::backend::Backends;
 use freefall_client_core::privacy::TargetBinding;
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
+use windows::Win32::UI::WindowsAndMessaging::{
+    IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_SETFOREGROUND, MB_YESNOCANCEL, MessageBoxW,
+};
+use windows::core::{PCWSTR, w};
 
 use crate::winlist;
 
@@ -34,6 +38,34 @@ pub fn init() -> Result<(), String> {
 /// window whose executable is NAME.exe.
 pub fn find_target(name: &str) -> Result<TargetBinding, String> {
     winlist::find_target(&probe::windows(), name, &probe::image_path)
+}
+
+pub fn consent_to_drive(target: &str) -> Result<(), String> {
+    let prompt =
+        format!("Allow real mouse and keyboard input in {target}? The selected scope will be shared. Press Esc twice to stop.");
+    if !ask(w!("Freefall Drive consent"), &prompt) {
+        return Err("Drive consent was declined".into());
+    }
+    Ok(())
+}
+
+pub fn confirm_action(summary: &str) -> bool {
+    ask(w!("Freefall action confirmation"), summary)
+}
+
+fn ask(title: PCWSTR, prompt: &str) -> bool {
+    let text: Vec<u16> = prompt.encode_utf16().filter(|&c| c != 0).chain(Some(0)).collect();
+    // SAFETY: NUL-terminated strings live through this call. No is the default;
+    // Esc cancels. A Yes click still goes through the session's input monitor.
+    let answer = unsafe {
+        MessageBoxW(
+            None,
+            PCWSTR(text.as_ptr()),
+            title,
+            MB_YESNOCANCEL | MB_DEFBUTTON2 | MB_ICONWARNING | MB_SETFOREGROUND,
+        )
+    };
+    answer == IDYES
 }
 
 /// Capture, UI Automation, input and the process probe. `target` is the

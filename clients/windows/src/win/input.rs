@@ -20,7 +20,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GUITHREADINFO, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetSystemMetrics, GetWindowThreadProcessId,
-    PostMessageW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WindowFromPoint,
+    PostMessageW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SetForegroundWindow,
+    WindowFromPoint,
 };
 
 use super::{monitor, probe};
@@ -214,9 +215,14 @@ impl WinInput {
             &|vk| unsafe { GetAsyncKeyState(vk as i32) } < 0,
             &keys::held_vks(&self.held),
         )?;
-        if let Some(target) = target {
-            // Private mode: the pointer and the keys stay on the bound app,
-            // as in background mode. Checked before anything is sent.
+        // Desktop mode must never feed generated input back into the command bar.
+        let launcher = std::env::var("FREEFALL_LAUNCHER_PID")
+            .ok()
+            .and_then(|s| s.parse::<u32>().ok());
+        let permitted = |h: HWND| {
+            target.is_none_or(|t| owned_by(h, t)) && launcher.is_none_or(|pid| probe::pid_of(h) != pid)
+        };
+        if target.is_some() || launcher.is_some() {
             let mut cursor = POINT::default();
             // SAFETY: plain reads; results are checked before use.
             let (cursor, front) = unsafe {
@@ -224,22 +230,19 @@ impl WinInput {
                 (cursor, GetForegroundWindow())
             };
             let on_target = |x: f64, y: f64| {
-                // SAFETY: a plain query; the window is checked against the target.
-                owned_by(
-                    unsafe {
-                        WindowFromPoint(POINT {
-                            x: x.floor() as i32,
-                            y: y.floor() as i32,
-                        })
-                    },
-                    target,
-                )
+                // SAFETY: query only.
+                permitted(unsafe {
+                    WindowFromPoint(POINT {
+                        x: x.floor() as i32,
+                        y: y.floor() as i32,
+                    })
+                })
             };
             keys::require_on_target(
                 events,
                 (cursor.x as f64, cursor.y as f64),
                 &on_target,
-                owned_by(front, target),
+                permitted(front),
             )?;
         }
         let (screen, layout) = screen_and_layout();
@@ -252,7 +255,7 @@ impl WinInput {
             |held: &Held| keys::modifier_guard(&|vk| unsafe { GetAsyncKeyState(vk as i32) } < 0, &keys::held_vks(held));
         // SAFETY: a plain read.
         let front = || unsafe { GetForegroundWindow() }.0 as isize;
-        let on_target = |w: isize| target.is_none_or(|t| owned_by(HWND(w as *mut _), t));
+        let on_target = |w: isize| permitted(HWND(w as *mut _));
         let mut watch = keys::TypingWatch::new(&user_input, &modifiers, &front, &on_target);
         keys::drive(
             events,
@@ -273,6 +276,25 @@ impl WinInput {
 impl Input for WinInput {
     fn name(&self) -> &'static str {
         "win32"
+    }
+
+    fn activate(&self, target: TargetBinding) -> Result<(), String> {
+        let windows = probe::windows();
+        let hwnd = winlist::paint_order(&windows, target)
+            .last()
+            .map(|(id, _)| probe::hwnd(*id))
+            .ok_or("the bound app is no longer visible")?;
+        // SAFETY: foreground manipulation targets the current matching PID and start time only.
+        if probe::owner_of(hwnd).0 != target.pid || probe::start_time(target.pid) != Some(target.start_time) {
+            return Err("the bound app changed".into());
+        }
+        unsafe {
+            let _ = SetForegroundWindow(hwnd);
+            if probe::owner_of(GetForegroundWindow()).0 != target.pid {
+                return Err("Windows kept another app in front".into());
+            }
+        }
+        Ok(())
     }
 
     fn post(

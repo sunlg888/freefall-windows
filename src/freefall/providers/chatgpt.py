@@ -8,8 +8,9 @@ What Freefall does and does not do here:
 
 - It finds `codex` in the usual install folders, then absolute PATH folders
   (never empty, relative or current-folder entries), or takes an absolute
-  `codex_bin` / FREEFALL_CODEX_BIN. The file and its folder must be owned by
-  root or the user and not writable by others. It never installs or downloads
+  `codex_bin` / FREEFALL_CODEX_BIN. On Unix it checks ownership and modes.
+  On Windows it requires a native .exe on a local ACL-protected volume and
+  checks the owner and DACL up to the drive root. It never installs or downloads
   it, and every Codex command runs with that one path, a trimmed environment
   (no API keys) and the home or an empty folder as working folder.
 - It never reads, copies or forwards the user's Codex credentials. It only
@@ -38,23 +39,29 @@ from __future__ import annotations
 import asyncio
 import atexit
 import json
+import logging
 import os
 import re
 import subprocess
+import sys
+import time
 from collections import deque
+from contextlib import aclosing
 from glob import glob
 from pathlib import Path
 from typing import Any, AsyncIterator, Callable, Sequence
 
 from .. import __version__
+from ..config import DEFAULT_CODEX_MODEL
 from .base import Delta, Frame, Message, ProviderError, StreamTiming, ToolSpec
 
+logger = logging.getLogger(__name__)
 TOOL_NAME = "freefall_commands"
 MAX_LINES_PER_CALL = 24
 MAX_LINE_CHARS = 2000
 
 TOOL_DESCRIPTION = (
-    "Hand Freefall the next command lines to run on the user's Mac. Each string is one command in the "
+    "Hand Freefall the next command lines to run on the user's computer. Each string is one command in the "
     'Freefall grammar from your instructions (for example: press cmd+t, click 412 230, type "hello", '
     'done "summary"). Freefall checks every line with its safety gate before anything happens.'
 )
@@ -136,6 +143,11 @@ _SYSTEM_PATH = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"]
 def _candidate_dirs(home: Path) -> list[str]:
     """Where `codex` usually lives. Searched before PATH, so an earlier PATH
     folder cannot shadow a normal install."""
+    if sys.platform == "win32":
+        return [
+            str(home / "AppData" / "Local" / "Programs" / "OpenAI" / "Codex" / "bin"),
+            str(home / ".local" / "bin"),
+        ]
     dirs = [
         str(home / ".local/bin"),
         "/opt/homebrew/bin",
@@ -150,7 +162,13 @@ def _candidate_dirs(home: Path) -> list[str]:
 
 
 def ownership_issue() -> str | None:
-    """Windows needs a native ownership check before we can trust a CLI."""
+    """Explain when this platform cannot check executable ownership."""
+    if sys.platform == "win32":
+        try:
+            from . import _windows_executable  # noqa: F401 -- pywin32 is part of the Windows Brain
+        except ImportError:
+            return "Freefall could not check Windows ACLs. Repair the Freefall installation (pywin32 is required)."
+        return None
     if not hasattr(os, "getuid"):
         return (
             "Freefall could not find a trusted Codex CLI because file ownership checks "
@@ -163,6 +181,10 @@ def _safe_owner(path: Path) -> bool:
     """Owned by root or this user, not writable by others (or by a group that is not wheel/admin)."""
     if ownership_issue():
         return False
+    if sys.platform == "win32":
+        from ._windows_executable import trusted_directory
+
+        return trusted_directory(path)
     try:
         st = path.stat()
     except OSError:
@@ -173,12 +195,17 @@ def _safe_owner(path: Path) -> bool:
 
 
 def trusted_executable(path: str | Path) -> str | None:
-    """`path` itself (absolute, unresolved) when it is an executable file that
-    nobody but root, admins or this user can replace: the file, its folder,
-    and the file and folder a symlink points to. Else None."""
+    """A trusted absolute executable or None. On Unix keep the original path;
+    on Windows use the physical path after checking any directory junctions."""
     p = Path(path)
     if not p.is_absolute():
         return None
+    if sys.platform == "win32":
+        if ownership_issue():
+            return None
+        from ._windows_executable import trusted_executable as trusted_windows_executable
+
+        return trusted_windows_executable(p)
     try:
         real = p.resolve(strict=True)
     except (OSError, RuntimeError):
@@ -192,13 +219,16 @@ def trusted_executable(path: str | Path) -> str | None:
 
 def _path_dirs(env: dict[str, str]) -> list[str]:
     """PATH folders that may be searched: absolute only, never empty, relative or the current folder."""
+    # Resolving a Windows PATH entry can contact a network share before its
+    # drive and junctions have been checked. Compare its spelling here.
+    normalize = os.path.abspath if sys.platform == "win32" else os.path.realpath
     try:
-        cwd = os.path.realpath(os.getcwd())
+        cwd = os.path.normcase(normalize(os.getcwd()))
     except OSError:
         cwd = None
     out = []
     for entry in env.get("PATH", "").split(os.pathsep):
-        if not entry or not os.path.isabs(entry) or os.path.realpath(entry) == cwd:
+        if not entry or not os.path.isabs(entry) or os.path.normcase(normalize(entry)) == cwd:
             continue
         out.append(entry)
     return out
@@ -220,13 +250,19 @@ def find_codex(config: Any = None, env: dict[str, str] | None = None, home: Path
     if explicit:
         p = os.path.expanduser(explicit)
         return trusted_executable(p) if os.path.isabs(p) else None
+    windows = sys.platform == "win32"
+    try:
+        cwd = Path.cwd().resolve() if windows else None
+    except (OSError, RuntimeError):
+        cwd = None
     seen: set[str] = set()
     for folder in [*_candidate_dirs(home or Path.home()), *_path_dirs(env)]:
-        if folder in seen or not _safe_owner(Path(folder)):
+        key = os.path.normcase(folder)
+        if key in seen or (not windows and not _safe_owner(Path(folder))):
             continue
-        seen.add(folder)
-        found = trusted_executable(os.path.join(folder, "codex"))
-        if found:
+        seen.add(key)
+        found = trusted_executable(os.path.join(folder, "codex.exe" if windows else "codex"))
+        if found and (not windows or Path(found).parent != cwd):
             return found
     return None
 
@@ -254,6 +290,7 @@ _ENV_KEEP = {
     "all_proxy",
     "__CF_USER_TEXT_ENCODING",
 }
+_WINDOWS_ENV_KEEP = {"USERPROFILE", "HOMEDRIVE", "HOMEPATH", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP"}
 
 
 def child_env(codex: str, env: dict[str, str] | None = None, home: Path | None = None) -> dict[str, str]:
@@ -261,6 +298,15 @@ def child_env(codex: str, env: dict[str, str] | None = None, home: Path | None =
     `codex` was found, where it really lives (an npm install runs
     `#!/usr/bin/env node`), the usual install folders and the system ones."""
     env = os.environ if env is None else env
+    if sys.platform == "win32":
+        import win32api
+
+        keep = {k.upper() for k in _ENV_KEEP} | _WINDOWS_ENV_KEEP
+        out = {k.upper(): v for k, v in env.items() if k.upper() in keep or k.upper().startswith("LC_")}
+        out["SYSTEMROOT"] = out["WINDIR"] = win32api.GetWindowsDirectory()
+        folders = [os.path.dirname(codex), win32api.GetSystemDirectory()]
+        out["PATH"] = os.pathsep.join(f for f in folders if _safe_owner(Path(f)))
+        return out
     out = {k: v for k, v in env.items() if k in _ENV_KEEP or k.startswith("LC_")}
     folders = [
         os.path.dirname(codex),
@@ -277,17 +323,19 @@ def child_env(codex: str, env: dict[str, str] | None = None, home: Path | None =
 
 
 def _run(argv: list[str], timeout: float = 15) -> subprocess.CompletedProcess | None:
-    """Run a Codex CLI command: trimmed environment, home folder as the working
-    folder (no project config from wherever the brain was started)."""
+    """Run a Codex CLI command outside the project with a trimmed environment."""
+    windows = sys.platform == "win32"
     try:
         return subprocess.run(
             argv,
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=timeout,
             stdin=subprocess.DEVNULL,
             env=child_env(argv[0]),
-            cwd=str(Path.home()),
+            cwd=os.path.dirname(argv[0]) if windows else str(Path.home()),
+            creationflags=subprocess.CREATE_NO_WINDOW if windows else 0,
         )
     except (OSError, subprocess.SubprocessError):
         return None
@@ -424,16 +472,17 @@ class Transport:
         return ""
 
 
-_LIVE_PIDS: set[int] = set()
+_LIVE_PROCESSES: set[asyncio.subprocess.Process] = set()
 
 
 @atexit.register
 def _kill_leftovers() -> None:
-    for pid in list(_LIVE_PIDS):
-        try:
-            os.kill(pid, 15)
-        except OSError:
-            pass
+    for proc in list(_LIVE_PROCESSES):
+        if proc.returncode is None:
+            try:
+                proc.terminate()  # Windows uses the process handle via TerminateProcess
+            except OSError:
+                pass
 
 
 class ProcessTransport(Transport):
@@ -456,10 +505,11 @@ class ProcessTransport(Transport):
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 limit=32 * 1024 * 1024,
+                creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
             )
         except OSError as exc:
             raise ProviderError(f"could not start the Codex CLI ({exc.strerror or exc})") from exc
-        _LIVE_PIDS.add(self.proc.pid)
+        _LIVE_PROCESSES.add(self.proc)
         self._err_task = asyncio.create_task(self._drain_stderr())
 
     async def _drain_stderr(self) -> None:
@@ -511,7 +561,7 @@ class ProcessTransport(Transport):
                     await p.wait()
                 except ProcessLookupError:
                     pass
-        _LIVE_PIDS.discard(p.pid)
+        _LIVE_PROCESSES.discard(p)
         if self._err_task:
             self._err_task.cancel()
 
@@ -529,7 +579,27 @@ class CodexClient:
         self._reader: asyncio.Task | None = None
         self.closed = False
         self.account: dict | None = None
+        self._models: dict[str, dict] | None = None
         self.loop = asyncio.get_running_loop()
+
+    async def models(self) -> dict[str, dict]:
+        if self._models is not None:
+            return self._models
+        models: dict[str, dict] = {}
+        params: dict[str, Any] = {"limit": 100, "includeHidden": True}
+        for _ in range(50):
+            page = await self.request("model/list", params, timeout=30)
+            if not isinstance(page, dict) or not isinstance(page.get("data"), list):
+                raise ProviderError("Codex returned an invalid model list")
+            for item in page["data"]:
+                if isinstance(item, dict) and isinstance(item.get("id"), str):
+                    models[item["id"]] = item
+            cursor = page.get("nextCursor")
+            if not cursor:
+                self._models = models
+                return models
+            params["cursor"] = cursor
+        raise ProviderError("Codex returned too many model list pages")
 
     async def start(self) -> None:
         self._reader = asyncio.create_task(self._read_loop())
@@ -697,6 +767,10 @@ def build_input(messages: Sequence[Message], images: Sequence[Frame]) -> tuple[s
     return TOOL_PREAMBLE + system, items
 
 
+class CodexIdleTimeout(ProviderError):
+    """A verified interrupted turn that produced no commands is safe to retry."""
+
+
 class ChatGPTProvider:
     """Plans with the user's ChatGPT plan through their own Codex CLI."""
 
@@ -714,6 +788,7 @@ class ChatGPTProvider:
         argv: list[str] | None = None,
         transport_factory: Callable[[list[str], str | None], Transport] | None = None,
         turn_timeout_s: float = 90.0,
+        turn_limit_s: float = 240.0,
     ):
         self.model = "" if model in ("", "default") else model
         self.name = f"chatgpt:{self.model or 'default'}"
@@ -723,29 +798,50 @@ class ChatGPTProvider:
         self._argv = argv
         self._factory = transport_factory
         self.turn_timeout_s = turn_timeout_s
+        self.turn_limit_s = turn_limit_s
         self.timing = StreamTiming()
 
     def _launch(self) -> list[str]:
         if self._argv is None:
             if not self.codex_bin:
                 raise ProviderError(ownership_issue() or INSTALL_HINT)
-            self._argv = launch_argv(self.codex_bin)
+            codex = trusted_executable(self.codex_bin) if sys.platform == "win32" else self.codex_bin
+            if not codex:
+                raise ProviderError(ownership_issue() or INSTALL_HINT)
+            self._argv = launch_argv(codex)
         return self._argv
 
     async def _client(self) -> CodexClient:
         argv = await asyncio.to_thread(self._launch) if self._argv is None else self._argv
         if self.workdir:
             Path(self.workdir).mkdir(mode=0o700, parents=True, exist_ok=True)
+            if sys.platform == "win32" and not _safe_owner(Path(self.workdir)):
+                raise ProviderError("the Codex working directory must be on a trusted local Windows path")
         client = await shared_client(argv, self.workdir, self._factory)
         if not client.account:
             raise ProviderError(f"the Codex CLI is not signed in. {SIGN_IN_HINT}")
+        if sys.platform == "win32" and (
+            not isinstance(client.account, dict) or client.account.get("type") != "chatgpt"
+        ):
+            raise ProviderError(f"the Codex CLI is not signed in with ChatGPT. {SIGN_IN_HINT}")
         return client
 
     async def warm(self) -> None:
         """Start the shared app-server now (no thread, no turn, nothing sent
         about the screen), so the first request does not wait for it. A
         failure here changes nothing: the first request reports it as before."""
-        await self._client()
+        client = await self._client()
+        await self._check_model(client)
+
+    async def _check_model(self, client: CodexClient) -> None:
+        if not self.model:
+            return
+        model = (await client.models()).get(self.model)
+        if model is None:
+            raise ProviderError(f"Codex model {self.model} is unavailable for this ChatGPT account")
+        efforts = model.get("supportedReasoningEfforts") or []
+        if self.effort and not any(isinstance(e, dict) and e.get("reasoningEffort") == self.effort for e in efforts):
+            raise ProviderError(f"Codex model {self.model} does not support reasoning effort {self.effort}")
 
     def _thread_params(self, instructions: str) -> dict:
         p: dict[str, Any] = {
@@ -772,9 +868,36 @@ class ChatGPTProvider:
         max_tokens: int = 800,
     ) -> AsyncIterator[str]:
         self.timing = StreamTiming()
+        for attempt in range(2):
+            # Close the underlying generator promptly when the caller stops early.
+            try:
+                async with aclosing(self._stream_once(messages, images)) as stream:
+                    async for delta in stream:
+                        yield delta
+                return
+            except CodexIdleTimeout as exc:
+                if attempt or sys.platform != "win32":
+                    raise
+                logger.warning("%s. Retrying once with the same model", exc)
+
+    async def _stream_once(self, messages: list[Message], images: Sequence[Frame]) -> AsyncIterator[str]:
+        started_at = time.perf_counter()
         client = await self._client()
+        await self._check_model(client)
         instructions, items = build_input(messages, images)
         started = await client.request("thread/start", self._thread_params(instructions))
+        reported_model = (started or {}).get("model")
+        if self.model and reported_model != self.model:
+            raise ProviderError(f"Codex reported model {reported_model!r} for requested model {self.model!r}")
+        logger.info(
+            "Codex thread requested_model=%s reported_model=%s effort=%s account=%s images=%d setup_ms=%.0f",
+            self.model,
+            reported_model,
+            self.effort,
+            client.account.get("type") if isinstance(client.account, dict) else "unknown",
+            len(images),
+            (time.perf_counter() - started_at) * 1000,
+        )
         thread_id = str(((started or {}).get("thread") or {}).get("id") or "")
         if not thread_id:
             raise ProviderError("Codex thread/start returned no thread id")
@@ -791,8 +914,11 @@ class ChatGPTProvider:
         calls_seen: set[str] = set()
         attempt = 0
         attempt_len = 0
+        last_event = "turn/start"
         try:
             turn_params: dict[str, Any] = {"threadId": thread_id, "input": items}
+            if self.model:
+                turn_params["model"] = self.model
             if self.effort:
                 turn_params["effort"] = self.effort
             turn = await client.request("turn/start", turn_params)
@@ -803,11 +929,14 @@ class ChatGPTProvider:
             # wait_for: on Python 3.11, wait_for drops a cancel that lands as
             # the message arrives, and the brain then waits forever for a
             # turn it cancelled (an early done during the Codex turn).
-            deadline = asyncio.get_running_loop().time() + self.turn_timeout_s
+            loop = asyncio.get_running_loop()
+            turn_started_at = loop.time()
+            deadline = turn_started_at + self.turn_timeout_s
+            hard_limit = turn_started_at + self.turn_limit_s
             while True:
-                if deadline - asyncio.get_running_loop().time() <= 0:
+                if loop.time() >= min(deadline, hard_limit):
                     raise TimeoutError
-                async with asyncio.timeout_at(deadline):
+                async with asyncio.timeout_at(min(deadline, hard_limit)):
                     msg = await queue.get()
                 if msg is None:
                     raise ProviderError(
@@ -816,6 +945,21 @@ class ChatGPTProvider:
                     )
                 method = msg.get("method")
                 params = msg.get("params") or {}
+                last_event = method
+                if method in {
+                    "item/started",
+                    "item/completed",
+                    "item/reasoning/summaryTextDelta",
+                    "item/reasoning/textDelta",
+                    "item/agentMessage/delta",
+                    "item/tool/call",
+                    "model/safetyBuffering/updated",
+                }:
+                    deadline = loop.time() + self.turn_timeout_s
+                if method == "model/rerouted":
+                    raise ProviderError(
+                        f"Codex rerouted {self.model or reported_model} to {params.get('toModel')}; stopped"
+                    )
                 if "id" in msg:  # a request from Codex
                     if method == "item/tool/call" and params.get("tool") == TOOL_NAME and not params.get("namespace"):
                         call = str(params.get("callId") or "")
@@ -838,6 +982,12 @@ class ChatGPTProvider:
                             },
                         )
                         for line in lines:
+                            if not sent_lines:
+                                logger.info(
+                                    "Codex first command model=%s elapsed_ms=%.0f",
+                                    reported_model,
+                                    (time.perf_counter() - started_at) * 1000,
+                                )
                             self.timing.mark_token()
                             sent_lines += 1
                             yield Delta(line + "\n", attempt_len, attempt)
@@ -878,6 +1028,13 @@ class ChatGPTProvider:
                     if t.get("status") == "failed":
                         err = t.get("error") or {}
                         raise ProviderError(f"Codex turn failed: {str(err.get('message') or 'unknown')[:200]}")
+                    if t.get("status") != "completed":
+                        raise ProviderError(f"Codex turn ended with status {t.get('status')!r}")
+                    logger.info(
+                        "Codex turn completed model=%s elapsed_ms=%.0f",
+                        reported_model,
+                        (time.perf_counter() - started_at) * 1000,
+                    )
                     break
             if not sent_lines and "".join(text).strip():
                 # The model wrote its lines as chat text: the parser and the
@@ -885,7 +1042,24 @@ class ChatGPTProvider:
                 self.timing.mark_token()
                 yield "".join(text).strip() + "\n"
         except TimeoutError as exc:
-            raise ProviderError(f"the Codex turn took longer than {self.turn_timeout_s:.0f} s") from exc
+            elapsed = loop.time() - turn_started_at
+            failure = f"the Codex turn took longer than {elapsed:.1f} s (model={self.model or reported_model}, last event={last_event})"
+            if not sent_lines and turn_id and not client.closed and sys.platform == "win32":
+                try:
+                    await client.request("turn/interrupt", {"threadId": thread_id, "turnId": turn_id}, timeout=5)
+                    async with asyncio.timeout(5):
+                        while (event := await queue.get()) is not None:
+                            stopped_turn = (event.get("params") or {}).get("turn") or {}
+                            if event.get("method") == "turn/completed" and stopped_turn.get("id") == turn_id:
+                                finished = True
+                                break
+                            if "id" in event:
+                                await self._deny(client, event)
+                except (TimeoutError, ProviderError):
+                    pass
+                if finished:
+                    raise CodexIdleTimeout(failure) from exc
+            raise ProviderError(failure) from exc
         finally:
             client.unsubscribe(thread_id)
             if turn_id and not finished and not client.closed:
@@ -914,8 +1088,10 @@ class ChatGPTProvider:
 def create(model: str, config: Any) -> ChatGPTProvider:
     data_dir = Path(getattr(config, "data_dir", "") or Path.home() / ".freefall").expanduser()
     return ChatGPTProvider(
-        model,
+        model if model not in ("", "default") else (getattr(config, "codex_model", "") or DEFAULT_CODEX_MODEL),
         codex_bin=find_codex(config),
         workdir=str(data_dir / "chatgpt-workdir"),
         effort=getattr(config, "codex_effort", "low"),
+        turn_timeout_s=getattr(config, "codex_idle_timeout_s", 90.0),
+        turn_limit_s=getattr(config, "codex_turn_limit_s", 240.0),
     )

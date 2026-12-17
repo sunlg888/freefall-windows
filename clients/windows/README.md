@@ -61,11 +61,12 @@ has focus: Windows does not pass input meant for an elevated window to a
 non-elevated process's hooks. Click a normal window first, or close the
 terminal running `freefall-windows`. The client says so before the first frame.
 
-Drive mode needs a consent UI the headless binary does not have, so
-`freefall-windows` refuses `--mode drive` today (TODO in
-`clients/core/src/runner.rs`). The drive fixes above are tested with fakes on
-any OS and, on the Windows runner, by `tests/e2e_windows.rs`; none has run on
-a real desktop yet.
+The patched Windows launcher enables Drive for a Private target after
+authenticating its loopback Brain and showing a Windows consent dialog. The
+default is dry-run. In Drive, the client presents the Brain's confirmation
+requests and verifies target focus again before approving. The launcher starts
+and stops its own processes. See [the patched launcher guide](../../docs/windows-patched-ko.md)
+for setup and the real Windows verification results.
 
 The session sends `platform: "windows"` in `session.create`, so the brain plans
 ctrl shortcuts (`cmd` is the Windows key there), the safety gate confirms

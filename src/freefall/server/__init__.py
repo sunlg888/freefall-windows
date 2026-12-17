@@ -249,10 +249,16 @@ def ws_logger() -> logging.Logger:
     return log
 
 
-async def serve(host, port, cfg):
+async def serve(host, port, cfg, *, ready=None, control_channel=True):
     hub = Hub(cfg, owner_token=take_owner_token())
-    path = socket_path(port)
-    async with listen(hub.websocket, host, port, max_size=8 << 20, origins=[None], logger=ws_logger()):
+    async with listen(hub.websocket, host, port, max_size=8 << 20, origins=[None], logger=ws_logger()) as server:
+        bound_port = server.sockets[0].getsockname()[1]
+        if ready is not None:
+            ready(bound_port)
+        if not control_channel:
+            await asyncio.Future()
+            return
+        path = socket_path(bound_port)
         if sys.platform == "win32":
             control = await _start_windows_control(hub, path)
         else:

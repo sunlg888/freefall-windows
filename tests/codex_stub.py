@@ -180,13 +180,39 @@ def serve():
                 out({"id": rid, "result": {"data": data[:1], "nextCursor": "p2"}})
             else:
                 out({"id": rid, "result": {"data": data[1:] if params.get("cursor") else data, "nextCursor": None}})
+        elif method == "model/list":
+            out(
+                {
+                    "id": rid,
+                    "result": {
+                        "data": [
+                            {
+                                "id": "gpt-6.1-terra",
+                                "supportedReasoningEfforts": [
+                                    {"reasoningEffort": "low"},
+                                    {"reasoningEffort": "medium"},
+                                ],
+                            }
+                        ]
+                    },
+                }
+            )
         elif method == "thread/start":
             if not locked_down(params):
                 out({"id": rid, "error": {"code": -32600, "message": "stub: thread is not locked down"}})
                 continue
             threads += 1
             tid = f"thr_{threads}"
-            out({"id": rid, "result": {"thread": {"id": tid}, "model": "stub-model", "sandbox": {"type": "readOnly"}}})
+            out(
+                {
+                    "id": rid,
+                    "result": {
+                        "thread": {"id": tid},
+                        "model": params.get("model", "stub-model"),
+                        "sandbox": {"type": "readOnly"},
+                    },
+                }
+            )
             out({"method": "thread/started", "params": {"thread": {"id": tid}}})
         elif method == "turn/start":
             tid, turn_no = params["threadId"], turn_no + 1

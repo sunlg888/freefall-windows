@@ -16,7 +16,7 @@ use crate::backend::Backends;
 use crate::fakes;
 use crate::privacy::{CaptureScope, TargetBinding, private_display};
 use crate::protocol::{BrainEvent, DEFAULT_BRAIN_URL, Mode};
-use crate::session::{Client, ClientConfig, UserMonitor};
+use crate::session::{Client, ClientConfig, ConfirmHandler, OwnerHandshake, UserMonitor};
 use crate::transport::{Transport, WsTransport};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -30,6 +30,14 @@ pub struct Args {
 }
 
 pub fn parse_args(args: &[String]) -> Result<Args, String> {
+    parse(args, false)
+}
+
+pub fn parse_windows_args(args: &[String]) -> Result<Args, String> {
+    parse(args, true)
+}
+
+fn parse(args: &[String], private_drive: bool) -> Result<Args, String> {
     let mut a = Args {
         brain: DEFAULT_BRAIN_URL.into(),
         text: None,
@@ -52,16 +60,8 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
             other => return Err(format!("unknown argument {other}\n{USAGE}")),
         }
     }
-    // TODO(drive): drive stays refused until (1) a consent flow exists and
-    // (2) the drive fixes from the #55 review have run on a real Windows
-    // desktop: held keys left out of the modifier guard and released on Esc
-    // twice, takeover, a cut-short SendInput and exit (plan::Held,
-    // Input::release_all, Client's Drop); takeover firing while a batch runs
-    // (Client::poll_user before every command); drive points and keys
-    // refused outside the target in Private mode (keys::require_on_target).
-    // All are built and tested with fakes; none has run on Windows yet.
-    if a.mode == Mode::Drive {
-        return Err("drive mode needs the app's consent flow, which this headless client does not have".into());
+    if a.mode == Mode::Drive && (!private_drive || a.fake) {
+        return Err("drive requires the Windows launcher".into());
     }
     // Background acts only on a bound app, and only --private binds one: a full
     // screen session would answer every acting line with no_target_app (#1155).
@@ -164,6 +164,18 @@ pub fn run_with_output(
     a: &Args,
     backends: Backends,
     hooks: RunHooks,
+    output: impl FnMut(String),
+) -> Result<(), String> {
+    run_with_owner(client_name, a, backends, hooks, None, None, output)
+}
+
+pub fn run_with_owner(
+    client_name: &str,
+    a: &Args,
+    backends: Backends,
+    hooks: RunHooks,
+    owner: Option<OwnerHandshake>,
+    confirm: Option<ConfirmHandler>,
     mut output: impl FnMut(String),
 ) -> Result<(), String> {
     // Don't submit a task the client would abandon at once.
@@ -172,6 +184,11 @@ pub fn run_with_output(
     }
     let mut cfg = ClientConfig::new(client_name);
     cfg.mode = a.mode;
+    if a.mode == Mode::Drive && owner.is_none() {
+        return Err("drive requires an authenticated launcher session".into());
+    }
+    cfg.drive_consent = a.mode == Mode::Drive;
+    cfg.owner = owner;
     if let Some(name) = &a.private {
         // Select once. Capture still checks the bound instance on every frame.
         let display = if cfg.platform.as_deref() == Some("windows") {
@@ -193,8 +210,16 @@ pub fn run_with_output(
     let t = WsTransport::connect(&a.brain, Duration::from_secs(5))?;
     let mut c = Client::new(cfg, t, backends);
     c.set_user_monitor(hooks.user_events);
+    if let Some(confirm) = confirm {
+        c.set_confirmation_handler(confirm);
+    }
     let created = c.start(Duration::from_secs(5))?;
-    output(format!("session {} with {}", created.session, created.brain));
+    output(format!(
+        "session {} with {} provider={}",
+        created.session,
+        created.brain,
+        created.provider.as_deref().unwrap_or("unknown")
+    ));
     let sent = c.capture_once()?;
     for line in log_lines("capture", c.log.drain(..)) {
         output(line);
@@ -211,6 +236,9 @@ pub fn run_with_output(
         }
         Some(text) => {
             c.send_text(text)?;
+            if cfg!(windows) {
+                output("phase: 화면 분석 중".into());
+            }
             let start = Instant::now();
             wait_for_task(&mut c, Duration::from_secs(a.seconds), || start.elapsed())
         }
@@ -225,6 +253,9 @@ pub fn run_with_output(
             r.ok,
             r.error.as_deref().unwrap_or_default()
         ));
+    }
+    for (command_id, ms) in &c.input_timings {
+        output(format!("timing: {command_id} input_ms={ms:.1}"));
     }
     for s in &c.said {
         output(format!("say: {s}"));
@@ -291,7 +322,12 @@ fn wait_for_task<T: Transport>(
         }
         if let Some(BrainEvent::TaskUpdated(t)) = event {
             match t.state.as_str() {
-                "done" => return Ok(()),
+                "done" => {
+                    if let Some(summary) = t.notes.last().cloned() {
+                        c.said.push(summary);
+                    }
+                    return Ok(());
+                }
                 "stopped" => return Err("task stopped".into()),
                 _ => {}
             }

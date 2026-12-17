@@ -10,6 +10,7 @@ use freefall_client_core::plan::PlannedEvent;
 use freefall_client_core::privacy::{AxNode, CaptureScope, TargetBinding};
 use freefall_client_core::protocol::*;
 use freefall_client_core::safety::{ConfirmPolicy, Decision, UserEvent, UserEventKind};
+use freefall_client_core::session::OwnerHandshake;
 use freefall_client_core::transport::{Incoming, MemTransport, Transport, mem_pair};
 use freefall_client_core::{Client, ClientConfig};
 use serde_json::{Value, json};
@@ -90,6 +91,30 @@ fn button(title: &str, rect: [i64; 4], enabled: bool) -> AxNode {
         rect,
         ..Default::default()
     }
+}
+
+#[test]
+fn launcher_client_sends_no_screen_until_the_brain_proves_its_identity() {
+    let (client_end, brain_end) = mem_pair();
+    let (backends, handles) = fakes::backends(Some(APP));
+    let mut cfg = ClientConfig::new("freefall-windows/0.2");
+    cfg.owner = Some(OwnerHandshake {
+        nonce: "nonce".into(),
+        app_proof: "app-proof".into(),
+        brain_proof: "expected-brain-proof".into(),
+    });
+    let mut client = Client::new(cfg, client_end, backends);
+    let mut brain = Brain(brain_end);
+    assert!(!client.capture_once().unwrap());
+    assert!(client.send_text("sample").is_err());
+    brain.say(
+        ev::SESSION_CREATED,
+        json!({"session": "fake", "brain": "unexpected", "owner_proof": "forged"}),
+    );
+    assert!(client.start(T).unwrap_err().contains("authenticate"));
+    assert_eq!(brain.expect(ev::SESSION_CREATE)["owner_proof"], "app-proof");
+    assert!(client.session.is_none() && handles.posted.borrow().is_empty());
+    assert!(brain.idle());
 }
 
 #[test]

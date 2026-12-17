@@ -31,9 +31,7 @@ from freefall.types import Frame
 STUB = Path(__file__).with_name("codex_stub.py")
 MSGS = [Message("system", "SYSTEM PROMPT"), Message("user", "Task: open a new Safari tab")]
 FRAME = Frame(b"\xff\xd8jpeg", 64, 40, 0.0)
-# Trusting a Codex rests on POSIX owners and mode bits; on Windows none is
-# trusted (test_doctor_without_posix_ownership_checks), and the stub runs by shebang.
-posix_only = pytest.mark.skipif(sys.platform == "win32", reason="no Codex is trusted on Windows yet")
+posix_only = pytest.mark.skipif(sys.platform == "win32", reason="fixture uses POSIX executable modes and shebangs")
 
 
 @pytest.fixture(autouse=True)
@@ -51,7 +49,7 @@ def codex(tmp_path, monkeypatch):
     Codex a trimmed environment, so the stub's settings travel in a file the
     wrapper loads, not in environment variables."""
     if sys.platform == "win32":
-        pytest.skip("no Codex is trusted on Windows yet")
+        pytest.skip("fixture executes the Python stub by its POSIX shebang")
     exe = tmp_path / "bin" / "codex"
     exe.parent.mkdir()
     settings = tmp_path / "stub-settings.json"
@@ -119,8 +117,9 @@ def unexpected_status(_):
 
 
 def test_doctor_without_posix_ownership_checks(tmp_path, monkeypatch):
-    """Windows has no getuid. Neither discovery nor an explicit path can establish trust."""
+    """An unsupported platform with no ownership API cannot establish trust."""
     exe = make_exe(tmp_path / "bin/codex")
+    monkeypatch.setattr(sys, "platform", "unsupported")
     monkeypatch.delattr(os, "getuid", raising=False)
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     monkeypatch.setenv("PATH", str(exe.parent))
@@ -278,7 +277,7 @@ def test_doctor_missing_cli_with_ownership_checks(monkeypatch, provider):
 def test_chatgpt_needs_no_api_key_and_no_model():
     assert _key_vendor("chatgpt:") is None and _key_vendor("codex:gpt-5") is None
     p = get_provider("chatgpt:", Config(codex_bin="/nonexistent/codex"))
-    assert p.name == "chatgpt:default" and p.codex_bin is None and p.coordinate_space == "pixels"
+    assert p.name == "chatgpt:gpt-6.1-terra" and p.codex_bin is None and p.coordinate_space == "pixels"
     assert get_provider("chatgpt:some-model", Config()).name == "chatgpt:some-model"
 
 
@@ -477,6 +476,7 @@ async def fake_codex(t: MemoryTransport, on_turn):
             await on_turn(t)
         elif m == "turn/interrupt":
             await t.from_codex.put({"id": rid, "result": {}})
+            await t.from_codex.put(note("turn/completed", turn={"id": "U", "status": "interrupted"}))
 
 
 def run_memory(on_turn, consume):
@@ -527,6 +527,38 @@ def test_tool_call_lines_stream_out_and_codex_gets_an_answer():
     init = next(m for m in t.sent if m.get("method") == "initialize")["params"]
     assert init["capabilities"] == {"experimentalApi": True}
     assert not any(m.get("method") == "turn/interrupt" for m in t.sent)  # completed turns are not interrupted
+
+
+def test_model_reroute_stops_the_turn_before_commands():
+    async def turn(t):
+        await t.from_codex.put(note("model/rerouted", fromModel="gpt-6.1-terra", toModel="gpt-6.2-sol"))
+
+    async def consume(p):
+        with pytest.raises(ProviderError, match="rerouted.*gpt-6.2-sol"):
+            assert [line async for line in p.stream(MSGS)] == []
+
+    run_memory(turn, consume)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="retry is enabled for Windows")
+def test_windows_idle_retry_waits_for_interrupt_and_uses_same_provider():
+    calls = 0
+
+    async def turn(t):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            await t.from_codex.put(note("item/agentMessage/delta", delta='done "ok"'))
+            await t.from_codex.put(note("turn/completed", turn={"id": "U", "status": "completed"}))
+
+    async def consume(p):
+        p.turn_timeout_s = 0.08
+        return [line async for line in p.stream(MSGS)]
+
+    lines, t = run_memory(turn, consume)
+    assert lines == ['done "ok"\n']
+    methods = [m["method"] for m in t.sent if m.get("method", "").startswith("turn/")]
+    assert methods == ["turn/start", "turn/interrupt", "turn/start"]
 
 
 def test_a_cancelled_request_is_cancelled_at_every_loop_step():
@@ -683,7 +715,7 @@ def test_stub_process_round_trip_is_locked_down_on_the_wire(codex):
     sent = [e["in"] for e in entries if "in" in e]
     methods = [m.get("method") for m in sent]
     assert methods[:5] == ["initialize", "initialized", "account/read", "mcpServerStatus/list", "mcpServerStatus/list"]
-    assert methods[5] == "thread/start"  # the MCP check (two pages) passes before any thread starts
+    assert methods[5:7] == ["model/list", "thread/start"]  # after both pages of the MCP check
     start = sent[methods.index("thread/start")]["params"]
     assert Path(start["cwd"]) == codex.home / "data" / "chatgpt-workdir"  # an empty folder, not the user's project
     assert oct(Path(start["cwd"]).stat().st_mode & 0o777) == "0o700"

@@ -53,6 +53,9 @@ pub trait Accessibility {
 pub trait Input {
     /// `input_backend` in session.create.
     fn name(&self) -> &'static str;
+    fn activate(&self, _target: TargetBinding) -> Result<(), String> {
+        Err("this client cannot activate an app".into())
+    }
     /// Post events. Background mode delivers to `target` only (no pointer
     /// takeover); drive mode posts system input. Returns `observed.via`.
     fn post(
