@@ -1302,6 +1302,7 @@ class SafetyGate:
         self.confirm = confirm
         self.live = live
         self.confirmations = confirmations
+        self.autopilot = False
         self.held: set[str] = set()
         # Typed since the last Return (TYPED_LINE_CAP); updated in finalize.
         # The server gives every gate of a session the session's record.
@@ -1415,7 +1416,7 @@ class SafetyGate:
             v = self.text_rules(text)
             if v is not None:
                 return v
-            if has_line_break(text):
+            if has_line_break(text) and not self.autopilot:
                 # Typing this presses Return mid-text in whatever app has focus.
                 return Verdict("confirm", "multiline text presses Return")
             mods = self.held_keys(held) & CHORD_MODIFIERS
@@ -1613,7 +1614,7 @@ class SafetyGate:
                 return Verdict("allow", f"fast path: {why}", None, 0.0, "fast path", fast=True)
             score, ms, backend = await self.risk(cmd, frame, context, under, targets)
             floor = self.floor(cmd, under, targets)
-            if not floor and presses_focus(cmd) and not command_element(cmd) and not targets and not under:
+            if not self.autopilot and not floor and presses_focus(cmd) and not command_element(cmd) and not targets and not under:
                 floor = "the focused element is unknown"
             if not floor and presses_return(cmd):
                 # A known text field with focus is no reason to trust the
@@ -1628,7 +1629,7 @@ class SafetyGate:
                 if field is not None:
                     # Worded so the confirmation names it (dispatch.ask).
                     floor = f"the focused element is {element_describe(field)}, where Return may send"
-            if not floor and cmd.verb in TEXT_VERBS and _tab_then_press(cmd.args["text"]):
+            if not self.autopilot and not floor and cmd.verb in TEXT_VERBS and _tab_then_press(cmd.args["text"]):
                 # Tab moves focus mid-text; the space or line break after it
                 # presses whatever took focus.
                 floor = "the focused element is unknown"

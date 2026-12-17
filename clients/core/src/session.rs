@@ -204,6 +204,9 @@ impl<T: Transport> Client<T> {
             capabilities.push("task.outcome".into());
             if target_app.is_none() && self.cfg.mode == Mode::Drive {
                 capabilities.push("open.app".into());
+                if self.cfg.drive_consent && std::env::var("FREEFALL_AUTOPILOT").as_deref() == Ok("1") {
+                    capabilities.push("windows.autopilot".into());
+                }
             }
         }
         // The brain uses the first display until the frame metadata arrives.

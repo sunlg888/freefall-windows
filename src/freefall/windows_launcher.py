@@ -315,6 +315,12 @@ class Connection:
                               owner_proof(brain.token, OWNER_BRAIN_ROLE, nonce)))
             env = dict(base_env(), FREEFALL_APP_HANDSHAKE=proof, FREEFALL_FLOATING="1",
                        FREEFALL_LAUNCHER_PID=str(os.getpid()))
+            env.pop("FREEFALL_AUTOPILOT", None)
+            if mode == "Autopilot":
+                if target:
+                    raise ValueError("Autopilot은 전체 화면에서만 사용할 수 있습니다.")
+                env["FREEFALL_AUTOPILOT"] = "1"
+                mode = "drive"
             if mode == "drive":
                 env["FREEFALL_SESSION_CONSENT"] = "drive"
             self.proc = subprocess.Popen(
@@ -409,7 +415,8 @@ def desktop():
     entry.pack(side="left", fill="x", expand=True, padx=(0,5))
     line = ttk.Frame(root, padding=(10,0,10,4))
     line.pack(fill="x")
-    ttk.Label(line, textvariable=mode).pack(side="left")
+    indicator = ttk.Label(line, textvariable=mode)
+    indicator.pack(side="left")
     ttk.Label(line, textvariable=status, width=38).pack(side="left", padx=10)
     ttk.Label(line, textvariable=shortcut).pack(side="right")
     ttk.Label(root, textvariable=answer, wraplength=490, justify="left").pack(anchor="w", padx=10)
@@ -445,12 +452,39 @@ def desktop():
         cfg = Settings(model.get().strip(), effort.get(), url.get().strip(), speech.get())
         cfg.config()
         return cfg
-    def disconnect(*_):
+    def disconnect(*changes):
         nonlocal connection
+        if changes:  # Tk variable trace; widgets are already gone on shutdown.
+            indicator.configure(textvariable=mode, foreground="")
         if connection:
             old, connection = connection, None
             old.close()
             status.set("설정 변경 · 다음 입력 시 재연결")
+    def activate():
+        nonlocal connection
+        if mode.get() != "Autopilot" or connection is not None:
+            return
+        try:
+            cfg = selected()
+            if target.get().strip():
+                raise ValueError("Autopilot을 사용하려면 설정에서 대상 앱을 비워 주세요.")
+            if not messagebox.askyesno(
+                "Freefall Autopilot",
+                "이번 연결에서 전체 컴퓨터 제어와 주 화면 공유를 허용할까요?\n"
+                "클릭, 드래그, 키 입력, 앱 실행, 문서 편집과 저장은 추가 확인 없이 실행됩니다.\n"
+                "위험 작업 보호는 유지됩니다. 중지 버튼 또는 Esc 두 번으로 중단하세요.",
+                default="no", parent=root,
+            ):
+                mode.set("dry-run")
+                status.set("승인 거부 · 실행하지 않음")
+                return
+            if cfg != brain.settings:
+                cfg.save()
+            connection = Connection(brain, cfg, "Autopilot", "", post)
+            status.set("자율주행 연결 중")
+        except Exception as exc:
+            mode.set("dry-run")
+            answer.set(str(exc))
     def stop():
         cancelled.set()
         if connection:
@@ -464,6 +498,10 @@ def desktop():
         try:
             cfg = selected()
             app = target.get().strip()
+            if mode.get() == "Autopilot" and connection is None:
+                activate()
+                if connection is None:
+                    return
             if mode.get()=="background" and not app:
                 raise ValueError("Background에는 대상 앱이 필요합니다.")
             if connection is None:
@@ -482,9 +520,9 @@ def desktop():
             append("› "+text)
             entry.delete(0,"end")
             root.update_idletasks()
-            if mode.get()=="drive" and connection.proc:
+            if mode.get() in ("drive", "Autopilot") and connection.proc:
                 ctypes.windll.user32.AllowSetForegroundWindow(connection.proc.pid)
-            if mode.get()=="drive" and previous and win32gui.IsWindow(previous):
+            if mode.get() in ("drive", "Autopilot") and previous and win32gui.IsWindow(previous):
                 try:
                     win32gui.SetForegroundWindow(previous)
                 except Exception:
@@ -537,7 +575,9 @@ def desktop():
         work(lambda:emit("models",models=asyncio.run(list_models(cfg))))
     for variable in (mode,target,model,effort,speech,url):
         variable.trace_add("write",disconnect)
-    ttk.Combobox(top,textvariable=mode,values=("dry-run","drive","background"),width=11,state="readonly").pack(side="left")
+    selector = ttk.Combobox(top,textvariable=mode,values=("dry-run","drive","background","Autopilot"),width=11,state="readonly")
+    selector.pack(side="left")
+    selector.bind("<<ComboboxSelected>>", lambda _: activate())
     for label, fn in (("중지",stop),("마이크",voice),("설정·기록",toggle)):
         ttk.Button(top,text=label,width=8,command=fn).pack(side="left")
     ttk.Button(panel,text="모델 조회",command=models).grid(row=0,column=2)
@@ -562,6 +602,10 @@ def desktop():
         event = data["event"]
         if event=="ready":
             append("Session "+data["session"])
+            if mode.get() == "Autopilot":
+                indicator.configure(textvariable="", text="● 자율주행 활성", foreground="#b42318")
+                if status.get() == "자율주행 연결 중":
+                    status.set("대기 중")
         elif event=="task":
             t=data["task"]
             state=t.get("outcome") or t["state"]
@@ -581,6 +625,8 @@ def desktop():
         elif event in ("error","disconnect"):
             if event=="disconnect":
                 connection=None
+                if mode.get() == "Autopilot":
+                    mode.set("dry-run")
             status.set("오류")
             answer.set(data["message"][:250])
             append(data["message"])

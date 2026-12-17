@@ -138,6 +138,12 @@ class WireGate(SafetyGate):
             fast_path=cfg.risk_fast_path,
         )
 
+        if (self.platform == "windows" and session.mode == "drive"
+                and "windows.autopilot" in getattr(session, "capabilities", ())
+                and session.owner and session.consent and not session.target_app
+                and session.capture_mode == "screen"):
+            self.autopilot = True
+            self.confirmations = True
         self.held = session.held
         self.line = session.typed_line
 
