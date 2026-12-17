@@ -1637,7 +1637,12 @@ class SafetyGate:
                 # No usable score (a broken decider, see risk()): ask rather
                 # than read nothing as "no risk".
                 v = Verdict("confirm", f"no usable risk score: {backend}", None, ms, backend)
-            elif score >= self.threshold:
+            elif score >= self.threshold and not (
+                self.autopilot and backend == "local" and not floor and cmd.verb in TEXT_VERBS
+                and not risky(context)
+            ):
+                # A local keyword match in document contents alone does not
+                # authorize a prompt. Rules, risky tasks and targets still apply.
                 v = Verdict("confirm", f"risk {score:.2f} >= {self.threshold}", score, ms, backend)
             elif floor:
                 # Floor: the decider's score varies from call to call. Live, the

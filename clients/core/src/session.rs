@@ -206,6 +206,10 @@ impl<T: Transport> Client<T> {
                 capabilities.push("open.app".into());
                 if self.cfg.drive_consent && std::env::var("FREEFALL_AUTOPILOT").as_deref() == Ok("1") {
                     capabilities.push("windows.autopilot".into());
+                    // No modal UI in this session. Reject unexpected requests
+                    // (including those from an older Brain) without approving.
+                    self.confirm_handler = None;
+                    self.cfg.confirm = ConfirmPolicy::Deny;
                 }
             }
         }

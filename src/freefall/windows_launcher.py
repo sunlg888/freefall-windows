@@ -628,7 +628,8 @@ def desktop():
                 if mode.get() == "Autopilot":
                     mode.set("dry-run")
             status.set("오류")
-            answer.set(data["message"][:250])
+            if event == "disconnect" or not answer.get().startswith("자율주행 차단 · "):
+                answer.set(data["message"][:250])
             append(data["message"])
         elif event=="command":
             if not data["ok"]:

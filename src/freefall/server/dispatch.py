@@ -171,6 +171,8 @@ class WireGate(SafetyGate):
         return super().mouse_held(set(held) | self.reported_held())
 
     async def ask(self, cmd, verdict):
+        if self.autopilot:
+            return False
         s = self.s
         key = uuid.uuid4().hex
         await s.label("Waiting for you")
@@ -197,6 +199,10 @@ class WireGate(SafetyGate):
     async def finalize(self, cmd, v):
         v = self.ordered_verdict(cmd, v)
         s = self.s
+        if self.autopilot and v.action in ("confirm", "deny"):
+            # Explicit safety decisions cannot be overridden in this mode.
+            v.action = "deny"
+            await s.emit("say", text=f"자율주행 차단 · {v.reason}")
         await s.emit(
             "computer.safety.finished",
             cmd_id=s.cmd_id,
