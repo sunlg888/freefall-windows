@@ -923,9 +923,6 @@ class Session:
         )
         if planning and not self.local and self.mode == "background" and resolve_platform(self.platform) == "macos":
             b.hints.append(BACKGROUND_HINT)
-        if planning and sink.desktop_tools():
-            from ..windows_router import TOOL_HINT
-            b.hints.append(TOOL_HINT)
         if planning and self.draw_notes:
             b.hints.extend(self.draw_notes)
             self.draw_notes = []

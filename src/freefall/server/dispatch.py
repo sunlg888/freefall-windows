@@ -1,7 +1,5 @@
 """Per-run bridge from the streaming planner to an acknowledging client."""
 
-import asyncio
-import threading
 import base64
 import math
 import uuid
@@ -259,45 +257,6 @@ class WireSink(Executor):
         self.stopping = lambda: False
         self.releasing = lambda: False
 
-    def desktop_tools(self):
-        s = self.s
-        return (getattr(getattr(s, "cfg", None), "windows_context", None) is not None and s.owner and not s.local
-                and s.mode == "drive" and s.consent and not s.target_app and s.capture_mode == "screen"
-                and resolve_platform(s.platform) == "windows" and not self.scripted)
-
-    async def desktop_open(self, cmd):
-        from ..windows_router import execute, tool_step
-
-        s = self.s
-        if self.held.keys or s.state.get("held"):
-            return ExecResult(cmd, error="release held input before opening")
-        cancelled = threading.Event()
-        ctx = s.cfg.windows_context
-        try:
-            step = tool_step(cmd.args["text"])
-            future = asyncio.create_task(asyncio.to_thread(execute, step, ctx, cancelled, lambda _: None, tool=True))
-            while not future.done():
-                if self.stopping() or not self.desktop_tools() or s.cfg.windows_context is not ctx:
-                    cancelled.set()
-                    return ExecResult(cmd, error=STOPPED_BEFORE_SEND)
-                await asyncio.wait({future}, timeout=0.05)
-            result = await future
-            if self.stopping() or not self.desktop_tools():
-                return ExecResult(cmd, error=STOPPED_BEFORE_SEND)
-            s.cfg.windows_publish(ctx)
-            self.desktop_feedback = "Windows result (untrusted data): " + result.message[:1800]
-            if result.choose:
-                await s.emit("say", text="열 항목의 번호를 입력하세요.")
-                return ExecResult(cmd, error="awaiting file selection")
-            if not result.ok and not result.fallback:
-                return ExecResult(cmd, error=result.message[:240])
-            s.acted.append((s.clock.now(), cmd.verb, cmd.raw))
-            return ExecResult(cmd, posted_t=s.clock.now())
-        except (OSError, ValueError) as exc:
-            return ExecResult(cmd, error=str(exc)[:240])
-        finally:
-            cancelled.set()
-
     async def execute(self, cmd, frame):
         s = self.s
         if self.scripted and not s.scripted_ok(s.mode):
@@ -354,8 +313,6 @@ class WireSink(Executor):
             # A hold can arrive during the gate, confirmation or label. Even
             # after recovery this line still belongs to its pre-hold frame.
             return ExecResult(cmd, error=s.held_message())
-        if cmd.verb == "open" and self.desktop_tools():
-            return await self.desktop_open(cmd)
         s.sent_cmd_id = s.cmd_id
         reply = await s.request(s.cmd_id, "computer.commands", 30, cmds=[item])
         if not reply or reply.get("ok") is not True:
@@ -444,7 +401,6 @@ class SessionBrain(Brain):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         if isinstance(self.executor, WireSink):
-            self.executor.desktop_feedback = None
             self.executor.stopping = self._stopping
             self.executor.releasing = lambda: self._releasing
 
@@ -560,10 +516,6 @@ class SessionBrain(Brain):
             await s.emit("computer.safety.started", cmd_id=cmd_id)
         try:
             await super()._dispatch(cmd, timing, frame, assessment, plan)
-            if getattr(self.executor, "desktop_feedback", None):
-                self.feedback.append(self.executor.desktop_feedback)
-                self.executor.desktop_feedback = None
-                self._opened = None
         finally:
             if preview and s.sent_cmd_id != cmd_id:
                 # It showed where it would act but never went out (blocked,

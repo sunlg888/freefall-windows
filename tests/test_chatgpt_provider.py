@@ -277,7 +277,7 @@ def test_doctor_missing_cli_with_ownership_checks(monkeypatch, provider):
 def test_chatgpt_needs_no_api_key_and_no_model():
     assert _key_vendor("chatgpt:") is None and _key_vendor("codex:gpt-5") is None
     p = get_provider("chatgpt:", Config(codex_bin="/nonexistent/codex"))
-    assert p.name == "chatgpt:gpt-6.1-terra" and p.codex_bin is None and p.coordinate_space == "pixels"
+    assert p.name == "chatgpt:default" and p.codex_bin is None and p.coordinate_space == "pixels"
     assert get_provider("chatgpt:some-model", Config()).name == "chatgpt:some-model"
 
 

@@ -22,8 +22,6 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-DEFAULT_CODEX_MODEL = "gpt-6.1-terra"
-
 # vendor -> env var names tried in order
 DEFAULT_KEY_ENVS: dict[str, list[str]] = {
     "openai": ["OPENAI_API_KEY"],
@@ -94,7 +92,6 @@ CWD_CONFIG_UNTRUSTED = frozenset(
         "dexter_url",
         "dexter_allow_cleartext",
         "codex_bin",
-        "codex_model",
         # Where the screen and the voice go: a cloned repo must not pick
         # another company than the one the user chose.
         "provider",
@@ -267,10 +264,7 @@ class Config:
     # install folders, then absolute PATH folders; else an absolute path. Never
     # installed or downloaded by Freefall, and never set by ./freefall.toml.
     codex_bin: str = ""
-    codex_model: str = DEFAULT_CODEX_MODEL
     codex_effort: str = "low"  # reasoning effort per planner turn; "" = the model's default
-    codex_idle_timeout_s: float = 90.0
-    codex_turn_limit_s: float = 240.0
 
     # Ollama: thinking is off by default so thinking models
     # answer with command lines fast. [ollama] think = true keeps it on for
@@ -539,10 +533,6 @@ def load_config(path: str | Path | None = None, overrides: dict[str, Any] | None
         )
     if cfg.frames_per_turn < 1:
         raise ConfigError("frames_per_turn must be at least 1 (check FREEFALL_FRAMES_PER_TURN or the config file)")
-    if not 0 < cfg.codex_idle_timeout_s <= cfg.codex_turn_limit_s or not math.isfinite(cfg.codex_turn_limit_s):
-        raise ConfigError(
-            "Codex timeouts must be positive, with codex_idle_timeout_s no longer than codex_turn_limit_s"
-        )
     early = str(cfg.stt_early or "auto").strip().lower()
     if early not in ("auto", "on", "off"):
         raise ConfigError(

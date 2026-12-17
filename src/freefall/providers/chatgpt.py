@@ -52,7 +52,6 @@ from pathlib import Path
 from typing import Any, AsyncIterator, Callable, Sequence
 
 from .. import __version__
-from ..config import DEFAULT_CODEX_MODEL
 from .base import Delta, Frame, Message, ProviderError, StreamTiming, ToolSpec
 
 logger = logging.getLogger(__name__)
@@ -1088,7 +1087,7 @@ class ChatGPTProvider:
 def create(model: str, config: Any) -> ChatGPTProvider:
     data_dir = Path(getattr(config, "data_dir", "") or Path.home() / ".freefall").expanduser()
     return ChatGPTProvider(
-        model if model not in ("", "default") else (getattr(config, "codex_model", "") or DEFAULT_CODEX_MODEL),
+        model,
         codex_bin=find_codex(config),
         workdir=str(data_dir / "chatgpt-workdir"),
         effort=getattr(config, "codex_effort", "low"),
