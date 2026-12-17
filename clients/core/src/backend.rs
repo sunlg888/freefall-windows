@@ -53,6 +53,9 @@ pub trait Accessibility {
 pub trait Input {
     /// `input_backend` in session.create.
     fn name(&self) -> &'static str;
+    fn open_app(&self, _name: &str) -> Result<String, String> {
+        Err("open_not_found".into())
+    }
     fn activate(&self, _target: TargetBinding) -> Result<(), String> {
         Err("this client cannot activate an app".into())
     }

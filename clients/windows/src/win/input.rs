@@ -278,6 +278,10 @@ impl Input for WinInput {
         "win32"
     }
 
+    fn open_app(&self, name: &str) -> Result<String, String> {
+        super::open::launch(name)
+    }
+
     fn activate(&self, target: TargetBinding) -> Result<(), String> {
         let windows = probe::windows();
         let hwnd = winlist::paint_order(&windows, target)

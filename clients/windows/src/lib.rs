@@ -148,7 +148,7 @@ fn real(a: &Args, output: impl FnMut(String)) -> Result<(), String> {
     let backends = win::backends(target, a.mode == Mode::Background)?;
     let monitor = win::monitor::Monitor::start()?;
     let stopped = Arc::new(AtomicBool::new(false));
-    if owner.is_some() {
+    if owner.is_some() && std::env::var_os("FREEFALL_FLOATING").is_none() {
         let stopped = stopped.clone();
         std::thread::spawn(move || {
             let _ = std::io::stdin().read(&mut [0u8; 1]);

@@ -410,6 +410,10 @@ pub struct TaskUpdated {
     pub title: String,
     #[serde(default)]
     pub notes: Vec<String>,
+    #[serde(default)]
+    pub origin: String,
+    #[serde(default)]
+    pub outcome: Option<String>,
 }
 
 /// A decoded brain event. Events this skeleton does not act on stay `Other`.

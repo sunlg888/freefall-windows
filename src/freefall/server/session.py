@@ -338,6 +338,7 @@ class Session:
         # the app with memory.set. Held in this session only, never written
         # here; it reaches only the planner prompt.
         self.memory = ""
+        self.task_outcomes = {}
         self.user_tasks = set()  # task ids the user started in the app (origin "user")
         self.routines = {}  # supplied by this client only, never read from another session
         self.displays = {}  # display id -> session.create display info (origin, size in points)
@@ -832,6 +833,7 @@ class Session:
             # "user": typed, spoken or re-activated in the app. The app's
             # memory keeps only these, never a task the model added.
             origin="user" if t.id in self.user_tasks else "model",
+            **({"outcome": self.task_outcomes[t.id]} if t.id in self.task_outcomes else {}),
         )
 
     async def publish_tasks(self, completed=None, candidate=None):
@@ -923,6 +925,9 @@ class Session:
         )
         if planning and not self.local and self.mode == "background" and resolve_platform(self.platform) == "macos":
             b.hints.append(BACKGROUND_HINT)
+        if planning and self.owner and self.mode == "drive" and not self.target_app and "open.app" in self.capabilities:
+            b.hints.append('Windows client: use open "Name" for an installed application or a known user folder. '
+                           'Use its display name or executable stem, never arguments. Check the new frame before input.')
         if planning and self.draw_notes:
             b.hints.extend(self.draw_notes)
             self.draw_notes = []
@@ -1153,6 +1158,8 @@ class Session:
                 self.remember(t, outcome)
             # "asked": the model put a question to the user (spoken as a say
             # line); the user answers with a new request. Not a failure.
+            if "task.outcome" in self.capabilities:
+                self.task_outcomes[t.id] = result.status
             if result.status in ("done", "asked"):
                 self.tasks.note(result.summary or result.status, t.id)
                 if getattr(b, "recording", None) is not None:

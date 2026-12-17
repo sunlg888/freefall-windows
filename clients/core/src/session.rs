@@ -200,6 +200,12 @@ impl<T: Transport> Client<T> {
         if target_app.is_some() {
             capabilities.push(CAPABILITIES[1].to_string()); // element tables need a bound target
         }
+        if self.cfg.owner.is_some() && self.cfg.platform.as_deref() == Some("windows") {
+            capabilities.push("task.outcome".into());
+            if target_app.is_none() && self.cfg.mode == Mode::Drive {
+                capabilities.push("open.app".into());
+            }
+        }
         // The brain uses the first display until the frame metadata arrives.
         let mut displays = self.b.capture.displays();
         if self.cfg.platform.as_deref() == Some("windows")
@@ -233,6 +239,16 @@ impl<T: Transport> Client<T> {
             }
         }
         Err("no session.created from the brain".into())
+    }
+
+    pub(crate) fn resume_input(&mut self) {
+        self.stopped = false;
+        self.arbiter = InputArbiter::new();
+    }
+
+    pub(crate) fn user_stop(&mut self) -> Result<(), String> {
+        self.stopped = true;
+        self.halt(NackScope::Escape)
     }
 
     pub fn send_text(&mut self, text: &str) -> Result<(), String> {
@@ -396,9 +412,15 @@ impl<T: Transport> Client<T> {
                     approved = explicit.unwrap_or(self.cfg.confirm == ConfirmPolicy::Approve);
                     if explicit == Some(true) {
                         approved = self.poll_user()? == Decision::Ignore
-                            && self
-                                .binding()
-                                .is_some_and(|target| self.b.input.activate(target).is_ok());
+                            && match self.cfg.scope {
+                                CaptureScope::Private { binding, .. } => self.b.input.activate(binding).is_ok(),
+                                CaptureScope::FullScreen { .. } => {
+                                    self.cfg.mode == Mode::Drive
+                                        && self.cfg.drive_consent
+                                        && self.cfg.owner.is_some()
+                                        && self.session.is_some()
+                                }
+                            };
                     }
                 }
                 self.log.push(format!("confirm {:?}: {}", approved, r.summary));
@@ -639,6 +661,13 @@ impl<T: Transport> Client<T> {
             self.b.input.activate(binding)?;
             return Ok(json!({ "via": "activate", "app": name }));
         }
+        if self.cfg.mode == Mode::Drive && self.cfg.owner.is_some() && self.session.is_some() {
+            if !self.b.input.held().is_empty() {
+                return Err("release input before open".into());
+            }
+            let app = self.b.input.open_app(name)?;
+            return Ok(json!({"via":"windows-shell", "opened_app":app}));
+        }
         Err("bad_command: this client cannot open apps or folders yet".into())
     }
 
@@ -732,6 +761,11 @@ impl<T: Transport> Client<T> {
                 NackScope::Escape
             }
         };
+        self.halt(scope)?;
+        Ok(d)
+    }
+
+    fn halt(&mut self, scope: NackScope) -> Result<(), String> {
         let released = self.release_input();
         self.wake = None;
         let cmd_ids: Vec<String> = self.queue.drain(..).map(|c| c.cmd_id).collect();
@@ -749,8 +783,7 @@ impl<T: Transport> Client<T> {
             released,
         };
         self.send(ev::INPUT_NACK, &nack)?;
-        self.send_results()?;
-        Ok(d)
+        self.send_results()
     }
 
     /// `client.state` with the pointer and held keys. `frontmost` is the

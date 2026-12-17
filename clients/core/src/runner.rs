@@ -220,6 +220,9 @@ pub fn run_with_owner(
         created.brain,
         created.provider.as_deref().unwrap_or("unknown")
     ));
+    if cfg!(windows) && c.cfg.owner.is_some() && std::env::var_os("FREEFALL_FLOATING").is_some() {
+        return floating(&mut c, &mut output);
+    }
     let sent = c.capture_once()?;
     for line in log_lines("capture", c.log.drain(..)) {
         output(line);
@@ -276,6 +279,91 @@ pub fn run_with_owner(
         output(line);
     }
     outcome
+}
+
+/// The GUI transports requests and renders protocol events. The same Client
+/// handles every turn, including interrupt, confirmation and input release.
+fn floating<T: Transport>(c: &mut Client<T>, output: &mut impl FnMut(String)) -> Result<(), String> {
+    use serde_json::{Value, json};
+    use std::io::BufRead;
+    use std::sync::mpsc::{TryRecvError, channel};
+    let (tx, rx) = channel();
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lock().lines().map_while(Result::ok) {
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let mut last = Instant::now();
+    let mut active = false;
+    let mut paused = false;
+    output(json!({"event":"ready","session":c.session}).to_string());
+    loop {
+        c.poll_user()?;
+        if c.stopped() && !paused {
+            paused = true;
+            active = false;
+            output(json!({"event":"cancelled"}).to_string());
+        }
+        match rx.try_recv() {
+            Ok(line) => {
+                let req: Value = serde_json::from_str(&line).map_err(|e| e.to_string())?;
+                if req["stop"] == true {
+                    c.user_stop()?;
+                    continue;
+                }
+                if let Some(text) = req["text"].as_str() {
+                    if active {
+                        c.user_stop()?;
+                    }
+                    c.resume_input();
+                    paused = false;
+                    if !c.capture_once()? {
+                        output(json!({"event":"error","message":"화면을 캡처할 수 없습니다."}).to_string());
+                        active = false;
+                        continue;
+                    }
+                    c.send_text(text)?;
+                    active = true;
+                    last = Instant::now();
+                }
+            }
+            Err(TryRecvError::Disconnected) => {
+                c.user_stop()?;
+                return Ok(());
+            }
+            Err(TryRecvError::Empty) => {}
+        }
+        match c.pump(Duration::from_millis(50))? {
+            Some(BrainEvent::TaskUpdated(t)) if t.origin == "user" => {
+                active = t.state == "active";
+                output(json!({"event":"task","task":t}).to_string());
+            }
+            Some(BrainEvent::Say(s)) => output(json!({"event":"say","text":s.text}).to_string()),
+            Some(BrainEvent::Label(l)) => output(json!({"event":"label","label":l.label}).to_string()),
+            Some(BrainEvent::Error(e)) => {
+                active = false;
+                output(json!({"event":"error","message":e.message}).to_string());
+            }
+            _ => {}
+        }
+        if active && !paused && last.elapsed() >= Duration::from_secs(1) {
+            c.capture_once()?;
+            last = Instant::now();
+        }
+        for r in c.results.drain(..) {
+            output(
+                json!({"event":"command","id":r.cmd_id,"ok":r.ok,"error":r.error,"observed":r.observed}).to_string(),
+            );
+        }
+        c.labels.clear();
+        c.said.clear();
+        c.input_timings.clear();
+        for msg in c.log.drain(..) {
+            output(json!({"event":"log","message":msg}).to_string());
+        }
+    }
 }
 
 /// Session log lines for the terminal, each with `prefix`. A run whose
