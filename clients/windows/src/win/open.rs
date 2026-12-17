@@ -4,9 +4,13 @@ use super::probe;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::ptr::null;
-use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+use windows::Win32::Foundation::RECT;
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetForegroundWindow, GetSystemMetrics, GetWindowRect, SetForegroundWindow, SetWindowPos,
+    SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+};
 
-#[link(name = "shell32.dll", kind = "raw-dylib")]
+#[link(name = "shell32", kind = "raw-dylib")]
 unsafe extern "system" {
     fn ShellExecuteW(
         parent: isize,
@@ -17,7 +21,7 @@ unsafe extern "system" {
         show: i32,
     ) -> isize;
 }
-#[link(name = "advapi32.dll", kind = "raw-dylib")]
+#[link(name = "advapi32", kind = "raw-dylib")]
 unsafe extern "system" {
     fn RegGetValueW(
         key: isize,
@@ -130,13 +134,16 @@ pub fn launch(name: &str) -> Result<String, String> {
             .to_string_lossy()
             .to_lowercase()
     };
+    let before = probe::windows();
     let file = wide(&path);
     // SAFETY: local resolved filename, no arguments. The default verb is open.
     let result = unsafe { ShellExecuteW(0, null(), file.as_ptr(), null(), null(), 1) };
     if result <= 32 {
         return Err(format!("open failed: Windows {result}"));
     }
-    for _ in 0..25 {
+    let mut moved = false;
+    let mut tried = None;
+    for _ in 0..40 {
         // SAFETY: read-only foreground lookup.
         let h = unsafe { GetForegroundWindow() };
         if let Some(image) = probe::image_path(probe::owner_of(h).0) {
@@ -146,7 +153,51 @@ pub fn launch(name: &str) -> Result<String, String> {
                 .to_string_lossy()
                 .to_lowercase();
             if stem == target || (target == "calc" && stem == "calculatorapp") {
+                // FullScreen captures display 1 (primary). An app may remember a
+                // different monitor. Never move an existing user's window.
+                let pid = probe::pid_of(h);
+                let mut rect = RECT::default();
+                // SAFETY: query the foreground window and primary display dimensions.
+                let visible = unsafe {
+                    GetWindowRect(h, &mut rect).map_err(|_| "open: unknown window bounds")?;
+                    rect.right > rect.left
+                        && rect.right > 0 && rect.bottom > 0
+                        && rect.left < GetSystemMetrics(SM_CXSCREEN)
+                        && rect.top < GetSystemMetrics(SM_CYSCREEN)
+                };
+                if !visible {
+                    if before.iter().any(|(raw, _)| *raw == h.0 as isize)
+                        || probe::owner_of(h).0 != pid || moved {
+                        return Err("open: application outside the captured display".into());
+                    }
+                    // SAFETY: newly created matching foreground app only. Keep size and Z order.
+                    unsafe {
+                        if GetForegroundWindow() != h || probe::pid_of(h) != pid {
+                            return Err("open: foreground changed".into());
+                        }
+                        SetWindowPos(h, None, 48, 48, 0, 0, SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOZORDER)
+                            .map_err(|_| "open: could not move new window to captured display")?;
+                    }
+                    moved = true;
+                    std::thread::sleep(std::time::Duration::from_millis(150));
+                    continue;
+                }
                 return Ok(stem);
+            }
+        }
+        for (raw, window) in probe::windows() {
+            if !window.on_screen || tried == Some(raw)
+                || before.iter().any(|(id, old)| *id == raw && old.owner == window.owner) {
+                continue;
+            }
+            if probe::image_path(window.owner.pid).is_some_and(|p| crate::winlist::exe_matches(&p, &target))
+                && probe::start_time(window.owner.pid) == Some(window.owner.start_time)
+                && probe::pid_of(probe::hwnd(raw)) == window.owner.pid {
+                // SAFETY: only request focus for a newly observed window of the resolved app.
+                // Windows applies the foreground policy. Verify on the next poll.
+                unsafe { let _ = SetForegroundWindow(probe::hwnd(raw)); }
+                tried = Some(raw);
+                break;
             }
         }
         std::thread::sleep(std::time::Duration::from_millis(100));

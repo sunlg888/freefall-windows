@@ -215,6 +215,19 @@ def test_recoverable_table_and_prompts():
     assert system_prompt(platform="macos", app_client=True, guide=True) == system_prompt(platform="macos", guide=True)
 
 
+def test_native_windows_open_requires_capable_app_and_leaves_other_prompts_intact():
+    from freefall.brain.prompt import system_prompt
+
+    app = system_prompt(platform="windows", app_client=True, open_app=True)
+    assert 'open "Name"' in app and "Press win to open Start" not in app
+    for platform in ("windows", "macos", "linux"):
+        options = dict(platform=platform, app_client=platform != "windows")
+        assert system_prompt(open_app=True, **options) == system_prompt(**options)
+    assert system_prompt(platform="windows", app_client=True, guide=True, open_app=True) == system_prompt(
+        platform="windows", guide=True
+    )
+
+
 async def run_tasks(ws, s, texts, via="user"):
     """Run each text as a task to its end; via="mcp" starts it over the control channel."""
     for text in texts:

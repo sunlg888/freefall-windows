@@ -298,11 +298,15 @@ fn floating<T: Transport>(c: &mut Client<T>, output: &mut impl FnMut(String)) ->
     let mut last = Instant::now();
     let mut active = false;
     let mut paused = false;
+    let mut barrier = false;
+    let mut pending: Option<String> = None;
     output(json!({"event":"ready","session":c.session}).to_string());
     loop {
         c.poll_user()?;
         if c.stopped() && !paused {
             paused = true;
+            barrier = true;
+            pending = None;
             active = false;
             output(json!({"event":"cancelled"}).to_string());
         }
@@ -310,23 +314,20 @@ fn floating<T: Transport>(c: &mut Client<T>, output: &mut impl FnMut(String)) ->
             Ok(line) => {
                 let req: Value = serde_json::from_str(&line).map_err(|e| e.to_string())?;
                 if req["stop"] == true {
-                    c.user_stop()?;
+                    pending = None;
+                    if !paused {
+                        c.user_stop()?;
+                    }
                     continue;
                 }
                 if let Some(text) = req["text"].as_str() {
-                    if active {
+                    if active && !barrier {
                         c.user_stop()?;
-                    }
-                    c.resume_input();
-                    paused = false;
-                    if !c.capture_once()? {
-                        output(json!({"event":"error","message":"화면을 캡처할 수 없습니다."}).to_string());
+                        paused = true;
+                        barrier = true;
                         active = false;
-                        continue;
                     }
-                    c.send_text(text)?;
-                    active = true;
-                    last = Instant::now();
+                    pending = Some(text.to_string());
                 }
             }
             Err(TryRecvError::Disconnected) => {
@@ -335,13 +336,28 @@ fn floating<T: Transport>(c: &mut Client<T>, output: &mut impl FnMut(String)) ->
             }
             Err(TryRecvError::Empty) => {}
         }
+        // Ignore any old in-flight commands until the Brain acknowledges the NACK.
+        if !barrier && let Some(text) = pending.take() {
+            c.resume_input();
+            paused = false;
+            if !c.capture_once()? {
+                output(json!({"event":"error","message":"화면을 캡처할 수 없습니다."}).to_string());
+                continue;
+            }
+            c.send_text(&text)?;
+            active = true;
+            last = Instant::now();
+        }
         match c.pump(Duration::from_millis(50))? {
             Some(BrainEvent::TaskUpdated(t)) if t.origin == "user" => {
                 active = t.state == "active";
                 output(json!({"event":"task","task":t}).to_string());
             }
             Some(BrainEvent::Say(s)) => output(json!({"event":"say","text":s.text}).to_string()),
-            Some(BrainEvent::Label(l)) => output(json!({"event":"label","label":l.label}).to_string()),
+            Some(BrainEvent::Label(l)) => {
+                if l.label == "Paused" { barrier = false; }
+                output(json!({"event":"label","label":l.label}).to_string());
+            }
             Some(BrainEvent::Error(e)) => {
                 active = false;
                 output(json!({"event":"error","message":e.message}).to_string());

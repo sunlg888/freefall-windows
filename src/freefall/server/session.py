@@ -374,7 +374,7 @@ class Session:
     async def label(self, value):
         if value in ("Paused", "Listening"):
             self.held.clear()
-        if value != self.status:
+        if value != self.status or (value == "Paused" and "task.outcome" in self.capabilities):
             self.status = value
             await self.emit("computer.label.updated", label=value)
 
@@ -915,6 +915,7 @@ class Session:
                 guide=guide,
                 platform=self.platform,
                 app_client=not self.local,
+                open_app=self.owner and self.mode == "drive" and not self.target_app and "open.app" in self.capabilities,
                 background=self.mode == "background",
                 private_drive=self.mode == "drive" and self.capture_mode == "app" and bool(self.target_app),
                 # Drawing is a client feature: only a client that says it
@@ -925,9 +926,6 @@ class Session:
         )
         if planning and not self.local and self.mode == "background" and resolve_platform(self.platform) == "macos":
             b.hints.append(BACKGROUND_HINT)
-        if planning and self.owner and self.mode == "drive" and not self.target_app and "open.app" in self.capabilities:
-            b.hints.append('Windows client: use open "Name" for an installed application or a known user folder. '
-                           'Use its display name or executable stem, never arguments. Check the new frame before input.')
         if planning and self.draw_notes:
             b.hints.extend(self.draw_notes)
             self.draw_notes = []
@@ -1532,6 +1530,8 @@ class Session:
                 waits.append(asyncio.wait(tools, timeout=LIVE_TOOL_STOP_WAIT_S))
             await asyncio.gather(*waits)
             if self.current:
+                if "task.outcome" in self.capabilities:
+                    self.task_outcomes[self.current] = "cancelled"
                 self.stopped.add(self.current)
                 self.tasks.done(self.current)
                 self.current = None

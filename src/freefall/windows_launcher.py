@@ -322,6 +322,9 @@ class Connection:
                  "--mode", mode, *(["--private", target] if target else [])],
                 cwd=ROOT, env=env, creationflags=CREATION_FLAGS, stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8", errors="replace", bufsize=1)
+            if mode == "drive":
+                import ctypes
+                ctypes.windll.user32.AllowSetForegroundWindow(self.proc.pid)
             threading.Thread(target=self.write, daemon=True).start()
             detail = ""
             for line in self.proc.stdout:
@@ -379,7 +382,11 @@ def desktop():
     root = tk.Tk()
     root.title("Freefall for Windows")
     root.attributes("-topmost", True)
-    root.geometry("+18+8")
+    # Leave application menus and toolbars clear. Anchor to the work area
+    # so the taskbar remains accessible when the settings panel expands.
+    import win32api
+    bottom = win32api.GetMonitorInfo(win32api.MonitorFromPoint((0, 0)))["Work"][3]
+    root.geometry(f"-12-{max(0, root.winfo_screenheight() - bottom) + 10}")
     root.resizable(False, False)
     settings = Settings.read()
     events = queue.Queue()
@@ -475,6 +482,8 @@ def desktop():
             append("› "+text)
             entry.delete(0,"end")
             root.update_idletasks()
+            if mode.get()=="drive" and connection.proc:
+                ctypes.windll.user32.AllowSetForegroundWindow(connection.proc.pid)
             if mode.get()=="drive" and previous and win32gui.IsWindow(previous):
                 try:
                     win32gui.SetForegroundWindow(previous)
@@ -557,7 +566,8 @@ def desktop():
             t=data["task"]
             state=t.get("outcome") or t["state"]
             status.set({"active":"작업 중","done":"계획 완료" if mode.get()=="dry-run" else "작업 완료",
-                        "asked":"답변을 입력하세요","stopped":"중단 또는 거부","unverified":"결과 미확인"}.get(state,state))
+                        "asked":"답변을 입력하세요","stopped":"실행 실패 또는 거부",
+                        "cancelled":"중단됨","unverified":"결과 미확인"}.get(state,state))
             if state=="done" and not answer.get() and t["notes"]:
                 answer.set(t["notes"][-1][:250])
             append(f"#{t['task_id']} · {state}")

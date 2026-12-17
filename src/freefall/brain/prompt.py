@@ -257,6 +257,7 @@ def system_prompt(
     platform: str | None = None,
     language: str = "",
     app_client: bool = False,
+    open_app: bool = False,
     draw: bool = True,
     draw_visible: bool = False,
 ) -> str:
@@ -280,6 +281,13 @@ def system_prompt(
     """
     platform = resolve_platform(platform)
     prompt = _guide_prompt(platform, draw) if guide else _platform_prompt(platform)
+    if app_client and open_app and not guide and platform == "windows":
+        prompt = prompt.replace(
+            _WINDOWS_SHORTCUTS.splitlines()[0],
+            '- Launch installed apps and user folders with open "Name". Use the executable stem or display name. '
+            'Do not use Start, Run or taskbar search to launch them. Check the next frame before input. '
+            'Never act on the Freefall floating input bar.',
+        ).replace("wait MS ", 'open "Name"               (launch a Windows application or user folder, no arguments)\nwait MS ', 1)
     if app_client and not guide and platform == "macos":
         prompt = prompt.replace(_MAC_SPOTLIGHT_LINE, _MAC_OPEN_LINES).replace(
             "wait MS ", OPEN_COMMAND_LINE + "wait MS ", 1
