@@ -333,7 +333,7 @@ class Connection:
             if mode == "drive":
                 import ctypes
                 ctypes.windll.user32.AllowSetForegroundWindow(self.proc.pid)
-            threading.Thread(target=self.write, daemon=True).start()
+            threading.Thread(target=self.write, args=(brain,), daemon=True).start()
             detail = ""
             for line in self.proc.stdout:
                 detail = line.strip()
@@ -350,10 +350,21 @@ class Connection:
         finally:
             self.outgoing.put(None)
 
-    def write(self):
+    def write(self, brain):
         try:
             with self.proc.stdin as stream:
                 while (request := self.outgoing.get()) is not None:
+                    # Apply the settings captured at Enter before forwarding this
+                    # turn. The authenticated client and its session stay alive.
+                    cfg = request.pop("_settings", None)
+                    if cfg is not None and cfg != brain.settings:
+                        try:
+                            asyncio.run(brain.connect(cfg, self.closed))
+                        except Exception as exc:
+                            self.notify(self, dict(event="error", message=str(exc)))
+                            continue
+                        if self.closed.is_set():
+                            return
                     stream.write(json.dumps(request, ensure_ascii=False) + "\n")
                     stream.flush()
         except OSError:
@@ -423,8 +434,9 @@ def desktop():
     ttk.Label(line, textvariable=shortcut).pack(side="right")
     ttk.Label(root, textvariable=answer, wraplength=490, justify="left").pack(anchor="w", padx=10)
     panel = ttk.Frame(root, padding=8)
-    model_box = ttk.Combobox(panel, textvariable=model, values=[DEFAULT_CODEX_MODEL])
-    effort_box = ttk.Combobox(panel, textvariable=effort, values=["minimal","low","medium","high","xhigh"], state="readonly")
+    choices = {}
+    model_box = ttk.Combobox(panel, textvariable=model, state="readonly")
+    effort_box = ttk.Combobox(panel, textvariable=effort, state="readonly")
     for row,(name,widget) in enumerate([
         ("모델",model_box), ("추론 강도",effort_box),
         ("대상 앱 · 빈칸은 전체",ttk.Entry(panel,textvariable=target)),
@@ -450,7 +462,13 @@ def desktop():
             panel.pack_forget()
         else:
             panel.pack(fill="x")
+            if not choices:
+                models()
     def selected():
+        if choices and model.get() not in choices:
+            raise ValueError(f"사용할 수 없는 모델입니다. {model.get()}")
+        if choices and effort.get() not in choices[model.get()]:
+            raise ValueError("지원되는 추론 강도를 선택하세요.")
         cfg = Settings(model.get().strip(), effort.get(), url.get().strip(), speech.get())
         cfg.config()
         return cfg
@@ -529,7 +547,7 @@ def desktop():
                     win32gui.SetForegroundWindow(previous)
                 except Exception:
                     status.set("이전 창 전환 미확인")
-            request = {"text":text}
+            request = {"text":text, "_settings":cfg}
             if (mode.get() in ("drive", "Autopilot") and not app and previous
                     and win32gui.IsWindow(previous) and win32gui.GetClassName(previous) == "PPTFrameClass"):
                 request.update(hwnd=previous, pid=win32process.GetWindowThreadProcessId(previous)[1])
@@ -577,9 +595,22 @@ def desktop():
         if path:
             voice(path)
     def models():
-        cfg = selected()
-        work(lambda:emit("models",models=asyncio.run(list_models(cfg))))
-    for variable in (mode,target,model,effort,speech,url):
+        work(lambda:emit("models",models=asyncio.run(list_models(settings))))
+    def update_model(event=None):
+        options = choices.get(model.get(), [])
+        effort_box.configure(values=options)
+        if effort.get() not in options:
+            effort.set("")
+        try:
+            cfg = selected()
+            if event is not None:
+                cfg.save()
+                append(f"다음 명령부터 {cfg.model} / {cfg.effort}")
+        except Exception as exc:
+            answer.set(str(exc))
+    model_box.bind("<<ComboboxSelected>>", update_model)
+    effort_box.bind("<<ComboboxSelected>>", update_model)
+    for variable in (mode,target,speech,url):
         variable.trace_add("write",disconnect)
     selector = ttk.Combobox(top,textvariable=mode,values=("dry-run","drive","background","Autopilot"),width=11,state="readonly")
     selector.pack(side="left")
@@ -656,14 +687,14 @@ def desktop():
         elif event=="voice_end":
             voice_busy=False
         elif event=="models":
-            choices={k:v for k,v in data["models"].items() if not v.get("hidden")}
+            choices.clear()
+            choices.update({k:[e["reasoningEffort"] for e in v.get("supportedReasoningEfforts") or []]
+                            for k,v in data["models"].items() if not v.get("hidden")})
             model_box.configure(values=list(choices))
-            def update(_=None):
-                options=[v["reasoningEffort"] for v in choices.get(model.get(),{}).get("supportedReasoningEfforts",[])]
-                if options:
-                    effort_box.configure(values=options)
-            model_box.bind("<<ComboboxSelected>>",update)
-            update()
+            if choices:
+                update_model()
+            else:
+                answer.set("Codex에서 사용 가능한 모델을 찾지 못했습니다.")
     def poll():
         nonlocal previous
         h=win32gui.GetForegroundWindow()
