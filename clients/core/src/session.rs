@@ -126,6 +126,7 @@ pub struct Client<T: Transport> {
     /// fire while a batch runs.
     monitor: Option<UserMonitor>,
     confirm_handler: Option<ConfirmHandler>,
+    pub(crate) office: Option<crate::office::Office>,
     /// Local-only notes (never sent to the brain or a model).
     pub log: Vec<String>,
     pub said: Vec<String>,
@@ -159,6 +160,7 @@ impl<T: Transport> Client<T> {
             stopped: false,
             monitor: None,
             confirm_handler: None,
+            office: None,
             log: Vec::new(),
             said: Vec::new(),
             labels: Vec::new(),
@@ -204,6 +206,9 @@ impl<T: Transport> Client<T> {
             capabilities.push("task.outcome".into());
             if target_app.is_none() && self.cfg.mode == Mode::Drive {
                 capabilities.push("open.app".into());
+                if std::env::var_os("FREEFALL_OFFICE_PY").is_some() {
+                    capabilities.push("office.ppt".into());
+                }
                 if self.cfg.drive_consent && std::env::var("FREEFALL_AUTOPILOT").as_deref() == Ok("1") {
                     capabilities.push("windows.autopilot".into());
                     // No modal UI in this session. Reject unexpected requests
@@ -259,10 +264,18 @@ impl<T: Transport> Client<T> {
     }
 
     pub fn send_text(&mut self, text: &str) -> Result<(), String> {
+        self.send_context(text, Value::Null)
+    }
+
+    pub(crate) fn send_context(&mut self, text: &str, office: Value) -> Result<(), String> {
         if self.cfg.owner.is_some() && self.session.is_none() {
             return Err("the launcher Brain session is not authenticated".into());
         }
-        self.send(ev::INPUT_TEXT_APPEND, &json!({ "text": text }))
+        let mut data = json!({ "text": text });
+        if !office.is_null() {
+            data["office"] = office;
+        }
+        self.send(ev::INPUT_TEXT_APPEND, &data)
     }
 
     /// Capture and send one frame if the scope allows it, then the target's
@@ -484,6 +497,27 @@ impl<T: Transport> Client<T> {
                     break;
                 }
                 self.wake = None;
+            }
+            if let Some(body) = c.line.strip_prefix("office ") {
+                let reply = if self.stopped || self.cfg.mode != Mode::Drive || c.mode != Some(Mode::Drive)
+                    || self.binding().is_some() || self.cfg.owner.is_none() || !self.cfg.drive_consent
+                    || self.session.is_none() || !self.b.input.held().is_empty() || self.guard.tripped().is_some() {
+                    Err("Office scope denied".to_owned())
+                } else if let Some(worker) = &mut self.office {
+                    let Some(reply) = worker.poll(body) else { break };
+                    reply
+                } else {
+                    Err("No bound PowerPoint window".to_owned())
+                };
+                if reply.as_ref().is_err_and(|e| !e.starts_with("office_retry:")) {
+                    self.office = None;
+                }
+                self.finished.push(CommandResult {
+                    cmd_id: c.cmd_id, ok: reply.is_ok(), at: self.now(),
+                    error: reply.as_ref().err().cloned(), observed: reply.ok(),
+                });
+                self.queue.pop_front();
+                continue;
             }
             let result = self.execute(&c);
             self.finished.push(result);
@@ -773,6 +807,7 @@ impl<T: Transport> Client<T> {
     }
 
     fn halt(&mut self, scope: NackScope) -> Result<(), String> {
+        self.office = None;
         let released = self.release_input();
         self.wake = None;
         let cmd_ids: Vec<String> = self.queue.drain(..).map(|c| c.cmd_id).collect();

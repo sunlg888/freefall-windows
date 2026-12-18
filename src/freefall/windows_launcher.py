@@ -323,6 +323,8 @@ class Connection:
                 mode = "drive"
             if mode == "drive":
                 env["FREEFALL_SESSION_CONSENT"] = "drive"
+                if not target:
+                    env["FREEFALL_OFFICE_PY"] = str(Path(sys.executable).with_name("python.exe"))
             self.proc = subprocess.Popen(
                 [str(CLIENT), "--brain", f"ws://127.0.0.1:{brain.port}/v1/session",
                  "--mode", mode, *(["--private", target] if target else [])],
@@ -527,7 +529,11 @@ def desktop():
                     win32gui.SetForegroundWindow(previous)
                 except Exception:
                     status.set("이전 창 전환 미확인")
-            connection.outgoing.put({"text":text})
+            request = {"text":text}
+            if (mode.get() in ("drive", "Autopilot") and not app and previous
+                    and win32gui.IsWindow(previous) and win32gui.GetClassName(previous) == "PPTFrameClass"):
+                request.update(hwnd=previous, pid=win32process.GetWindowThreadProcessId(previous)[1])
+            connection.outgoing.put(request)
         except Exception as exc:
             answer.set(str(exc))
     def work(fn):

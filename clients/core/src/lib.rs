@@ -10,6 +10,7 @@ pub mod backend;
 pub mod fakes;
 pub mod lines;
 pub mod media;
+mod office;
 pub mod plan;
 pub mod privacy;
 pub use freefall_protocol as protocol;

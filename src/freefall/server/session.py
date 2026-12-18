@@ -308,6 +308,7 @@ class Session:
         self.app_notes = getattr(cfg, "app_notes", True)  # per-app notes in the prompt
         self.last_error = None
         self.capabilities = set()
+        self.office = None
         # (t, verb, line) per acknowledged mutating command, newest ACTION_TIMES_KEPT
         # only: the lines hold typed text, and benches read just their own run.
         self.acted: deque[tuple] = deque(maxlen=ACTION_TIMES_KEPT)
@@ -712,6 +713,20 @@ class Session:
                 self.transcription = asyncio.create_task(self.listen(bytes(self.audio), early))
                 self.audio.clear()
             case "input.text.append":
+                previous_slide = self.office
+                self.office = None
+                if (self.owner and self.platform == "windows" and self.mode == "drive"
+                        and self.consent and not self.target_app and self.capture_mode == "screen"
+                        and "office.ppt" in self.capabilities and isinstance(d.get("office"), dict)):
+                    self.office = d["office"]
+                    # Memory can be off. Resolve the previous verified range
+                    # only for this immediate follow-up in the same window.
+                    if previous_slide and all(previous_slide.get(k) == self.office.get(k)
+                                              for k in ("window", "slide", "document")):
+                        key = previous_slide.get("last_edit")
+                        if (key and key in self.office["paragraphs"]
+                                and self.office["paragraphs"][key] == previous_slide["paragraphs"].get(key)):
+                            self.office["previous_edit"] = key
                 self.request_pointer = _point(d.get("pointer"))
                 replay = d.get("replay", False)
                 if not isinstance(replay, bool):
@@ -924,6 +939,8 @@ class Session:
                 draw_visible="draw.visible" in self.capabilities and not self.local,
             ),
         )
+        if planning and self.office and self.mode == "drive" and self.owner and self.consent:
+            b.office = self.office
         if planning and not self.local and self.mode == "background" and resolve_platform(self.platform) == "macos":
             b.hints.append(BACKGROUND_HINT)
         if planning and self.draw_notes:

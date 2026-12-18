@@ -299,7 +299,8 @@ fn floating<T: Transport>(c: &mut Client<T>, output: &mut impl FnMut(String)) ->
     let mut active = false;
     let mut paused = false;
     let mut barrier = false;
-    let mut pending: Option<String> = None;
+    let mut pending: Option<Value> = None;
+    let mut reading = false;
     output(json!({"event":"ready","session":c.session}).to_string());
     loop {
         c.poll_user()?;
@@ -320,14 +321,15 @@ fn floating<T: Transport>(c: &mut Client<T>, output: &mut impl FnMut(String)) ->
                     }
                     continue;
                 }
-                if let Some(text) = req["text"].as_str() {
+                if req["text"].is_string() {
                     if active && !barrier {
                         c.user_stop()?;
                         paused = true;
                         barrier = true;
                         active = false;
                     }
-                    pending = Some(text.to_string());
+                    reading = false;
+                    pending = Some(req);
                 }
             }
             Err(TryRecvError::Disconnected) => {
@@ -337,20 +339,54 @@ fn floating<T: Transport>(c: &mut Client<T>, output: &mut impl FnMut(String)) ->
             Err(TryRecvError::Empty) => {}
         }
         // Ignore any old in-flight commands until the Brain acknowledges the NACK.
-        if !barrier && let Some(text) = pending.take() {
+        if !barrier && let Some(req) = pending.take() {
             c.resume_input();
             paused = false;
+            if !reading {
+                c.office = None;
+                if c.cfg.mode == Mode::Drive && c.cfg.owner.is_some() && c.cfg.drive_consent
+                    && matches!(c.cfg.scope, CaptureScope::FullScreen { .. })
+                    && let (Some(h), Some(p)) = (req["hwnd"].as_u64(), req["pid"].as_u64()) {
+                    c.office = crate::office::Office::spawn(h,p);
+                    if c.office.is_none() {
+                        output(json!({"event":"error","message":"PowerPoint Worker 시작 실패"}).to_string());
+                        continue;
+                    }
+                }
+            }
+            let mut context = Value::Null;
+            if let Some(worker) = &mut c.office {
+                match worker.poll("") {
+                    None => {
+                        reading = true;
+                        pending = Some(req);
+                        std::thread::sleep(Duration::from_millis(25));
+                        continue;
+                    }
+                    Some(Ok(data)) => context = data,
+                    Some(Err(message)) => {
+                        c.office = None;
+                        output(json!({"event":"error","message":message}).to_string());
+                        continue;
+                    }
+                }
+            }
+            reading = false;
             if !c.capture_once()? {
+                c.office = None;
                 output(json!({"event":"error","message":"화면을 캡처할 수 없습니다."}).to_string());
                 continue;
             }
-            c.send_text(&text)?;
+            c.send_context(req["text"].as_str().unwrap(), context)?;
             active = true;
             last = Instant::now();
         }
         match c.pump(Duration::from_millis(50))? {
             Some(BrainEvent::TaskUpdated(t)) if t.origin == "user" => {
                 active = t.state == "active";
+                if !active {
+                    c.office = None;
+                }
                 output(json!({"event":"task","task":t}).to_string());
             }
             Some(BrainEvent::Say(s)) => output(json!({"event":"say","text":s.text}).to_string()),

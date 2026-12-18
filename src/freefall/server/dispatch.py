@@ -271,6 +271,11 @@ class WireSink(Executor):
 
     async def execute(self, cmd, frame):
         s = self.s
+        if cmd.verb == "office" and not (
+            s.mode == "drive" and s.owner and s.consent and s.office and not s.target_app
+            and s.planning is not None and getattr(s.planning, "office", None) is s.office
+        ):
+            return ExecResult(cmd, error="Office session not authorized")
         if self.scripted and not s.scripted_ok(s.mode):
             return ExecResult(cmd, error="dry_run_only")
         if s.mode == "guide" and cmd.verb not in GUIDE_VERBS:
@@ -353,6 +358,20 @@ class WireSink(Executor):
         )
         result = ExecResult(cmd, posted_t=s.clock.now(), posted_client_t=client_t)
         observed = reply.get("observed")
+        if cmd.verb == "office":
+            if not isinstance(observed, dict):
+                return ExecResult(cmd, error="Office verification missing")
+            if cmd.args["op"] == "save":
+                if observed.get("saved") is not True:
+                    return ExecResult(cmd, error="Save unverified")
+            else:
+                key = cmd.args["id"]
+                if (observed.get("verified") != cmd.args["op"] or observed.get("id") != key
+                        or not isinstance(observed.get("text"), str)):
+                    return ExecResult(cmd, error="Office edit unverified")
+                s.office["paragraphs"][key] = observed["text"]
+                s.office["last_edit"] = key
+            s.planning.feedback.append("PowerPoint COM verified: " + cmd.raw)
         if cmd.verb == "open" and s.mode == "drive" and isinstance(observed, dict):
             display = observed.get("opened_app")
             if isinstance(display, str) and display.isprintable() and len(display) <= 256:
@@ -390,6 +409,8 @@ def _cmd_serial(cmd_id) -> int:
 
 def recoverable(error, mode):
     """The planner hint for a client refusal it may recover from, else None."""
+    if mode == "drive" and isinstance(error, str) and error.startswith("office_retry:"):
+        return error
     if not isinstance(error, str) or mode not in ("background", "dry-run"):
         return None
     return RECOVERY_HINTS.get(error.split(":")[0].strip())

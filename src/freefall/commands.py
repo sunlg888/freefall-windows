@@ -62,7 +62,7 @@ VERBS = {
     "note",
     "point",
     "focus",
-    "open",
+    "open", "office",
     "ink",
     "copy",
 } | INK_VERBS
@@ -85,7 +85,7 @@ VERB_ALIASES = {
 # Element commands (internal verbs; the wire line is `press #N`, `type #N "..."`,
 # `focus #N`). They act on an accessibility element by its id in the table.
 ELEMENT_VERBS = {"el_press", "el_type", "el_focus"}
-MUTATING = {"click", "double", "drag", "type", "press", "hold", "scroll", "open", "copy"} | ELEMENT_VERBS
+MUTATING = {"click", "double", "drag", "type", "press", "hold", "scroll", "open", "copy", "office"} | ELEMENT_VERBS
 POINTER = {"move", "click", "double", "drag", "scroll", "inspect"}
 # Mouse drawing in one turn, enforced by the brain where lines run (not only
 # said in the prompt): at most this many strokes (a `drag` line, or a `hold
@@ -388,6 +388,15 @@ def parse_line(
         return 0 <= x < width and 0 <= y < height
 
     verb_word = m.group(1)
+    if verb == "office":
+        import json
+        from .office import validate
+        try:
+            payload = json.loads(line.strip().split(None, 1)[-1])
+            validate(payload)
+        except ValueError as exc:
+            return bad(str(exc))
+        return Command(verb, payload, "office " + json.dumps(payload, ensure_ascii=False), index)
     if verb == "ink":
         sub = re.match(r"([A-Za-z_]+)\b(.*)$", rest)
         sub_verb = draw.DRAW_ALIASES.get(sub.group(1).lower(), sub.group(1).lower()) if sub else ""
