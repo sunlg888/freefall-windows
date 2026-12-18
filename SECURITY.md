@@ -1,24 +1,19 @@
-# Security
+# Security Policy
 
-Freefall can see your screen and, in `--live` mode, control your mouse and keyboard. Treat it like any tool with those powers.
+Freefall for Windows can capture desktop content, interact with applications, use Windows accessibility APIs, automate selected Office operations, and invoke a locally authenticated Codex CLI. Treat the software as experimental and review its scope and actions.
 
 ## Reporting a vulnerability
 
-Please report privately to the maintainers (open a private security advisory on the repository once it is public). Do not open a public issue for vulnerabilities. We aim to reply within 7 days.
+Do not open a public issue for an unpatched vulnerability or include secrets, private documents, screenshots, customer data, or internal company information. Use GitHub's private vulnerability reporting for this repository if it is enabled. If private reporting is unavailable, contact the repository owner through GitHub and provide only the minimum information needed to establish secure contact. Do not publish exploit details until a fix or coordinated disclosure plan is agreed.
 
-## What the project guarantees
+Include the affected version or commit, Windows and Office versions, a concise impact description, and safe reproduction steps. Redact personal paths, usernames, tokens, document content, and organization details.
 
-- **Disclosure first.** The app streams the whole screen to the model you pick by default and says so on one screen, accepted once, before any frame is sent; the menu bar shows what is sent and to whom while it runs. Private mode sends one app only. The command line injects nothing unless you pass `--live` and confirm at the prompt.
-- **Kill switch.** Esc twice within 1 s stops the run and releases held keys. Real mouse or keyboard input pauses the agent. `--live` refuses to start if the listen-only input tap cannot be installed.
-- **Confirmation for irreversible actions.** Sending a message or email, deleting, purchases and payments, and entering credentials ask first (the user can turn confirmations off). See the Safety section of the README.
-- **Passwords stay out.** Password and secure text field values are never read or sent. On macOS the app also blacks out password fields in every frame before it is encoded. The focused password field is always covered, wherever it is: on the whole screen the focused application's focus is checked (so a prompt in another app's panel counts), in Private mode the shared app's. When the app cannot tell whether the focused element is a password field, cannot read its bounds, or does not have Accessibility access, it sends no frame. Other password fields of the front app (or the shared app) are hidden on a best-effort basis, from a scan refreshed at most every half second. Chrome and other Chromium browsers are asked to expose their page content to Accessibility. When a browser reports the page as the focused element, the app asks the page for its focused element and then for the element at the caret. No frame is sent when the page shows no content to Accessibility, when a read fails, or when neither answers and a check of that page has not yet found it free of password fields. While a session runs, these browsers build accessibility trees, which costs them some CPU and memory. This browser path has not yet been checked on a real Mac, so for now treat password fields in Chrome and other Chromium browsers as best effort. While frames are held for more than about 2 s, the app says why and the agent pauses instead of acting on an old screenshot; if the hold lasts, the run stops and names the cause. Fields an app does not report to Accessibility, custom controls, and the Python-only capture of `freefall run` are not covered.
-- **No remote telemetry.** Timing logs are local JSONL files under `runs/`. Nothing is sent anywhere except the model and decision providers you configure.
-- **No keys on disk.** Keys are read from environment variables at call time. Config files only name the variable. Logs record variable names, never values. Provider error messages are reduced to the error text.
-- **Pinned dependencies.** Exact versions in `pyproject.toml`.
+## Maintainer review
 
-## What you should know
+External pull request code is untrusted. Review changes before running them. Never automatically execute or merge external contribution code. If execution is necessary, use an isolated disposable environment without credentials, personal files, production access, or signing secrets.
 
-- Screenshots of your screen are sent to the model provider you choose, and to the decision provider for risk and verification checks. Use a local server (`ollama:`, `lmstudio:`) if that is not acceptable.
-- `runs/*.jsonl` contains the prompts, typed text and model output. Keep it private.
-- Exclude apps from capture with `--exclude-app <bundle id>` (for example a password manager).
-- Grant Screen Recording, Accessibility and Input Monitoring only to the terminal you run it from.
+Review network behavior, authentication and process environments, filesystem access, screen capture and frame mapping, process launching, keyboard and mouse input, COM document access, dependency and workflow changes, and every change to authorization or safety controls.
+
+## Supported security surface
+
+The repository includes CI, CodeQL analysis, dependency auditing, pinned workflow actions, and Dependabot update configuration. Their presence does not guarantee that every alerting feature or repository-level protection is enabled. Report a security concern privately and avoid including sensitive data in public reports.
